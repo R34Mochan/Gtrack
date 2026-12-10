@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="G track">
+<meta name="theme-color" content="#000000">
+<title>G track</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="leaflet.css">
+<style>
+:root{--bar:#efeff0;--ink:#111;--hud:rgba(105,105,105,.82);--y:#f5e83a;--line:#2a7d2a;--sat:env(safe-area-inset-top);--sab:env(safe-area-inset-bottom)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:-apple-system,"Hiragino Sans","Helvetica Neue",sans-serif;overscroll-behavior:none;touch-action:manipulation}
+body{position:fixed;inset:0;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+.hidden{display:none!important}
+#app{position:absolute;inset:0;display:flex;flex-direction:column;padding-top:var(--sat);isolation:isolate}
+#panes{position:relative;flex:1;display:flex;flex-direction:column;min-height:0}
+.pane{position:relative;flex:1 1 0;min-height:60px;overflow:hidden;background:#000;isolation:isolate;z-index:0}
+.pane>canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+#map{position:absolute;inset:0;background:#f2efe9}
+.leaflet-container{font-family:inherit}
+.leaflet-control-attribution{font-size:10px!important}
+.split{position:relative;height:0;z-index:30}
+.split>i{position:absolute;left:50%;top:-12px;width:64px;height:24px;margin-left:-32px;border-radius:5px;background:#c9c9cc;box-shadow:0 1px 3px rgba(0,0,0,.5);touch-action:none;cursor:ns-resize}
+.split>i::before,.split>i::after{content:"";position:absolute;left:18px;right:18px;height:2px;background:#555}
+.split>i::before{top:9px}.split>i::after{top:13px}
+.ghost{position:absolute;z-index:20;padding:8px 12px;border-radius:8px;background:rgba(200,200,200,.75);color:#fff;font-size:17px;text-shadow:0 0 2px #888}
+#mapMode{right:10px;bottom:18px}
+#graphBtn{right:12px;bottom:12px;background:rgba(210,210,210,.85);color:#333;font-size:15px;text-shadow:none}
+#peakBtn{left:10px;bottom:10px;font-size:13px;padding:6px 10px;background:rgba(60,60,60,.7)}
+#peakTxt{position:absolute;right:6px;bottom:6px;font:600 11px/1.35 -apple-system,sans-serif;color:#e8eef6;text-align:right;z-index:5;pointer-events:none;background:rgba(0,0,0,.6);padding:3px 6px;border-radius:6px}
+#markBtn{position:absolute;z-index:25;right:12px;top:12px;width:62px;height:62px;border-radius:50%;background:#ffcc00;color:#000;font-weight:800;font-size:14px;box-shadow:0 2px 8px rgba(0,0,0,.6)}
+#hud{position:absolute;left:0;right:0;top:0;z-index:15;pointer-events:none}
+#hudL{position:absolute;left:0;top:0;background:var(--hud);padding:4px 8px 6px 8px;min-width:150px}
+.hr{display:grid;grid-template-columns:auto 1fr;align-items:baseline;column-gap:8px;line-height:1.08}
+.hr b{font:700 22px/1.1 "Arial Rounded MT Bold","Helvetica Neue",Arial,sans-serif;-webkit-text-stroke:.6px rgba(0,0,0,.55)}
+.hr span{font:700 26px/1.1 "Arial Rounded MT Bold","Helvetica Neue",Arial,sans-serif;text-align:right;-webkit-text-stroke:.6px rgba(0,0,0,.55);font-variant-numeric:tabular-nums}
+.hr small{font-size:14px}
+.hr.yr b{font-size:12px;line-height:1}
+#hudR{position:absolute;right:0;top:0;display:flex;flex-direction:column;align-items:flex-end;gap:6px}
+#spd{font:italic 700 34px/1 "Arial Rounded MT Bold","Helvetica Neue",Arial,sans-serif;color:var(--y);padding:6px 6px 0 0;text-shadow:-1.5px -1.5px 0 #222,1.5px -1.5px 0 #222,-1.5px 1.5px 0 #222,1.5px 1.5px 0 #222;font-variant-numeric:tabular-nums}
+#spd small{font-size:16px}
+#backBtn{pointer-events:auto;background:#d4d4d6;color:#111;font-size:24px;padding:10px 24px;border-radius:2px 0 0 2px}
+#hud.compact{background:rgba(38,38,40,.94);display:flex;flex-direction:column}
+#hud.compact #hudL{position:static;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:none;padding:4px 8px 0;min-width:0;column-gap:6px}
+#hud.compact .hr{display:flex;flex-direction:column;align-items:flex-start;line-height:1.05}
+#hud.compact .hr b{font-size:11px;-webkit-text-stroke:0}#hud.compact .hr span{font-size:18px;-webkit-text-stroke:0;text-align:left}#hud.compact .hr small{font-size:10px}
+#hud.compact .hr.yr b br{display:none}
+#hud.compact #hudR{position:static;flex-direction:row;align-items:center;justify-content:flex-end;padding:2px 8px 5px;gap:8px}
+#hud.compact #spd{font-size:24px;padding:0;margin-right:auto}#hud.compact #spd small{font-size:12px}
+#hud.compact #backBtn{font-size:15px;padding:6px 14px;border-radius:6px}
+#hud.compact #chip,#hud.compact #gpsTxt{margin-right:0}
+#chip{font:700 13px/1 -apple-system,sans-serif;padding:6px 9px;border-radius:12px;background:rgba(0,0,0,.6);margin-right:6px}
+#chip.rec{background:#d6201b}#chip.arm{background:#b07b00}
+#gpsTxt{font:600 11px/1 -apple-system,sans-serif;color:#333;background:rgba(255,255,255,.75);padding:3px 6px;border-radius:8px;margin-right:6px}
+#bar{flex:none;background:var(--bar);color:var(--ink);display:flex;align-items:center;justify-content:space-around;padding:6px 4px calc(6px + var(--sab));min-height:62px}
+#bar button{font-size:18px;padding:10px 7px;min-width:44px;min-height:44px;white-space:nowrap}
+#bar .rec{color:#d6201b;font-weight:700}#bar .on{color:#fff;background:#b07b00;border-radius:8px}
+#bar .recOn{color:#fff;background:#d6201b;border-radius:8px}
+/* スタート画面 */
+#start{position:fixed;inset:0;z-index:60;background:radial-gradient(circle at 50% 30%,#14315e,#050b16 70%);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px}
+#start h1{margin:0;font:900 54px/1 "Arial Rounded MT Bold","Arial Black",sans-serif;color:#e0251c;text-shadow:0 3px 0 #fff,0 6px 14px rgba(0,0,0,.6)}
+#start p{margin:0;color:#c8d4e6;text-align:center;font-size:15px;max-width:360px;line-height:1.6}
+.big{width:min(320px,90vw);padding:16px;border-radius:14px;font-size:18px;font-weight:700;background:#e0251c;color:#fff}
+.big.sec{background:#2b4a77}.big.ter{background:transparent;border:1.5px solid #5d7aa5}
+/* シート */
+#sheet{position:fixed;inset:0;z-index:70;background:#f4f4f6;color:#111;display:flex;flex-direction:column;padding-top:var(--sat)}
+#sheetHead{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid #ddd;background:#fff}
+#sheetHead b{font-size:18px}
+#sheetHead button{font-size:17px;color:#0a64d8;padding:8px}
+#sheetBody{flex:1;overflow:auto;padding:12px 14px calc(30px + var(--sab));-webkit-overflow-scrolling:touch}
+.grp{background:#fff;border-radius:12px;padding:6px 14px;margin:0 0 14px}
+.grp h3{margin:10px 0 4px;font-size:13px;color:#666;font-weight:600}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid #eee;min-height:44px}
+.row:last-child{border-bottom:0}
+.row label{flex:1;font-size:15px}
+.row .note{display:block;font-size:12px;color:#777;margin-top:2px}
+select,input[type=number],input[type=text]{font-size:16px;padding:7px 8px;border:1px solid #ccc;border-radius:8px;background:#fff;color:#111;max-width:52%}
+input[type=number]{width:90px}
+input[type=checkbox]{width:24px;height:24px}
+.btn{padding:10px 14px;border-radius:10px;background:#0a64d8;color:#fff;font-size:15px;font-weight:600;min-height:44px}
+.btn.g{background:#e6e6ea;color:#111}.btn.r{background:#d6201b}
+.btns{display:flex;flex-wrap:wrap;gap:8px;padding:10px 0}
+.runs .run{display:flex;gap:10px;align-items:flex-start;padding:12px 0;border-bottom:1px solid #eee}
+.run .info{flex:1}.run .nm{font-weight:700;font-size:15px}.run .sub{font-size:12px;color:#666;margin-top:2px}
+.run .acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.run .acts button{font-size:13px;padding:7px 10px;border-radius:8px;background:#e9eef7;color:#0a4fb0}
+table.t{width:100%;border-collapse:collapse;font-size:13px}
+table.t th,table.t td{padding:6px 4px;border-bottom:1px solid #eee;text-align:right;white-space:nowrap}
+table.t th:first-child,table.t td:first-child{text-align:left}
+.fig{position:relative;height:220px;background:#0b0f14;border-radius:8px;margin:8px 0}
+.fig canvas{position:absolute;inset:0;width:100%;height:100%}
+.lay{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;padding:10px 0}
+.lay button{border:2px solid #ccc;border-radius:10px;padding:6px;background:#fff;display:flex;flex-direction:column;gap:3px;height:110px}
+.lay button.sel{border-color:#0a64d8}
+.lay i{display:block;border-radius:3px;font-style:normal;font-size:10px;color:#fff;display:flex;align-items:center;justify-content:center}
+.lay .m{background:#9fc49a}.lay .b{background:#152a4f}.lay .g{background:#111;color:#7f7}
+.lay span{font-size:11px;color:#333}
+.muted{color:#777;font-size:12px;line-height:1.5}
+/* ダイアログ・トースト・キャリブ */
+#dlg{position:fixed;inset:0;z-index:90;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px}
+#dlg .box{background:#fff;color:#111;border-radius:14px;padding:18px;width:min(380px,100%);max-height:85vh;overflow:auto}
+#dlg .msg{font-size:15px;line-height:1.6;white-space:pre-wrap}
+#dlg .btns{justify-content:flex-end}
+#toast{position:fixed;left:50%;bottom:calc(90px + var(--sab));transform:translateX(-50%);z-index:95;background:rgba(20,20,20,.9);color:#fff;padding:10px 16px;border-radius:20px;font-size:14px;max-width:90vw;text-align:center;transition:opacity .3s;opacity:0;pointer-events:none}
+#toast.show{opacity:1}
+#cal{position:fixed;inset:0;z-index:80;background:rgba(5,12,25,.93);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;gap:14px;text-align:center}
+#cal h2{margin:0;font-size:22px}
+#cal .msg{font-size:15px;line-height:1.7;color:#d6e2f3;max-width:380px;white-space:pre-wrap}
+#cal .meter{width:min(300px,80vw);height:12px;border-radius:6px;background:#22324d;overflow:hidden}
+#cal .meter i{display:block;height:100%;width:0;background:#f39a3c}
+#cal .val{font:700 28px/1 -apple-system,sans-serif;color:var(--y);font-variant-numeric:tabular-nums}
+#markPop{position:fixed;z-index:85;right:12px;top:120px;background:#fff;color:#111;border-radius:12px;padding:8px;display:flex;flex-direction:column;gap:6px;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+#markPop button{padding:10px 16px;border-radius:8px;background:#ffe27a;font-weight:700}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="panes">
+    <div class="pane" id="pMap" data-k="m"><div id="map"></div><button id="mapMode" class="ghost">Mode</button></div>
+    <div class="pane" id="pBall" data-k="b"><canvas id="cBall"></canvas><button id="peakBtn" class="ghost">PEAK ↺</button><div id="peakTxt"></div></div>
+    <div class="pane" id="pGraph" data-k="g"><canvas id="cGraph"></canvas><button id="graphBtn" class="ghost">GRAPH</button></div>
+    <div id="hud">
+      <div id="hudL">
+        <div class="hr"><b style="color:#f39a3c">G</b><span style="color:#f39a3c" id="vG">0.00<small>G</small></span></div>
+        <div class="hr"><b style="color:#41d641">Gx</b><span style="color:#41d641" id="vX">0.00<small>G</small></span></div>
+        <div class="hr"><b style="color:#2f57e8">Gy</b><span style="color:#2f57e8" id="vY">0.00<small>G</small></span></div>
+        <div class="hr" id="rowZ"><b style="color:#34d1d8">Gz</b><span style="color:#34d1d8" id="vZ">0.00<small>G</small></span></div>
+        <div class="hr yr"><b style="color:#e23be2">Yaw<br>rate</b><span style="color:#e23be2" id="vW">0.00<small>rad/s</small></span></div>
+      </div>
+      <div id="hudR">
+        <div id="spd">0.0<small>km/h</small></div>
+        <button id="backBtn" class="hidden">Back</button>
+        <div id="chip">LIVE</div>
+        <div id="gpsTxt">GPS --</div>
+      </div>
+    </div>
+  </div>
+  <div id="bar"></div>
+</div>
+<button id="markBtn" class="hidden">MARK</button>
+
+<div id="start">
+  <h1>G track</h1>
+  <p>前後・左右・上下のGと車速・ヨーレートをリアルタイム表示し、記録・解析・CSV出力ができます。</p>
+  <button class="big" id="goLive">計測を開始</button>
+  <button class="big sec" id="goDemo">デモで試す（模擬走行データ）</button>
+  <button class="big ter" id="goRuns">記録データを見る</button>
+  <p class="muted" id="startNote" style="color:#8fa3c2">スマホをスタンドに固定してから開始してください。初回はモーションと位置情報の許可を求められます。</p>
+</div>
+
+<div id="sheet" class="hidden"><div id="sheetHead"><b id="sheetTitle"></b><button id="sheetClose">閉じる</button></div><div id="sheetBody"></div></div>
+<div id="dlg" class="hidden"><div class="box"><div class="msg" id="dlgMsg"></div><div class="btns" id="dlgBtns"></div></div></div>
+<div id="cal" class="hidden"><h2 id="calT"></h2><div class="msg" id="calMsg"></div><div class="val" id="calVal"></div><div class="meter"><i id="calBar"></i></div><div class="btns" id="calBtns" style="justify-content:center"></div></div>
+<div id="toast"></div>
+
+<script src="leaflet.js"></script>
+<script src="core.js"></script>
+<script src="sim.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

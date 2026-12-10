@@ -1,0 +1,851 @@
+/* G track — 画面・センサー・記録・解析 */
+{
+'use strict';
+const VER = '1.0.0';
+const $ = id => document.getElementById(id);
+const C = window.Core, G0 = C.G0, NS = C.NS;
+const DPR = Math.min(window.devicePixelRatio || 1, 3);
+const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const nowAbs = () => performance.timeOrigin + performance.now();
+const pad = (n, w = 2) => String(Math.floor(n)).padStart(w, '0');
+const fmtDT = ms => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+const fmtEl = s => { s = Math.max(0, s); return `${pad(s / 60)}:${pad(s % 60)}.${pad((s * 100) % 100)}`; };
+const f2 = (x, d = 2) => (isFinite(x) ? x : 0).toFixed(d);
+
+// ================= 設定 =================
+const DEF = {
+  maxG: 0.4, trailLen: 14, showPeak: true, showGz: true,
+  mode: 'B', bfc: 0.1, filter: 'bw2', fc: 5, zeroPhase: true,
+  invert: 'auto', flipX: false, flipY: false, flipYaw: false,
+  trigThr: 0.3, trigStop: 0.1, trigHold: 5, trigPre: 5, trigMaxMin: 30,
+  wakeLock: true, geocode: true,
+  intervals: [{ type: 'acc', from: 0, to: 100 }, { type: 'dec', from: 100, to: 0 }],
+  gates: [], sections: [], gateR: 15,
+  markersOn: false, markerLabels: '段差,異音,振動,その他',
+  tiles: 'gsi_pale', follow: true,
+  vehicle: '', condition: '',
+  layout: 'mbg', sizes: {},
+  gch: { spd: true, G: true, yaw: true, gx: false, gy: false, gz: false }, span: 30, spdMax: 120, yawMax: 1.0, gGraphMax: 0, playRate: 1
+};
+let S = Object.assign({}, DEF);
+try { const s = JSON.parse(localStorage.getItem('gtrack.settings') || '{}'); S = Object.assign({}, DEF, s); S.gch = Object.assign({}, DEF.gch, s.gch || {}); } catch (e) { }
+const saveS = () => { try { localStorage.setItem('gtrack.settings', JSON.stringify(S)); } catch (e) { } };
+const procSet = () => ({ mode: S.mode, bfc: S.bfc, filter: S.filter, fc: S.fc, zeroPhase: S.zeroPhase, flipX: S.flipX, flipY: S.flipY, flipYaw: S.flipYaw });
+const gGraphMax = () => S.gGraphMax > 0 ? S.gGraphMax : S.maxG * 1.5;
+const invertNow = () => S.invert === 'on' ? true : S.invert === 'off' ? false : IOS;
+
+// ================= UI小物 =================
+let toastT;
+function toast(m, ms = 2400) { const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), ms); }
+function dlg(msg, btns, html) {
+  return new Promise(res => {
+    $('dlgMsg').innerHTML = (msg ? `<div>${esc(msg)}</div>` : '') + (html || '');
+    $('dlgBtns').innerHTML = btns.map((b, i) => `<button class="btn ${b.c || ''}" data-i="${i}">${esc(b.t)}</button>`).join('');
+    $('dlg').classList.remove('hidden');
+    $('dlgBtns').onclick = e => { const i = e.target.dataset.i; if (i == null) return; const b = btns[+i]; const extra = b.read ? b.read() : undefined; $('dlg').classList.add('hidden'); res(extra !== undefined ? extra : b.v); };
+  });
+}
+function openSheet(title, html, after) { $('sheetTitle').textContent = title; $('sheetBody').innerHTML = html; $('sheet').classList.remove('hidden'); $('sheetBody').scrollTop = 0; if (after) after($('sheetBody')); }
+function closeSheet() { $('sheet').classList.add('hidden'); $('sheetBody').innerHTML = ''; if (state.phase !== 'start') { layout(); } }
+$('sheetClose').onclick = closeSheet;
+
+// ================= IndexedDB =================
+const DB = {
+  db: null,
+  open() { return new Promise((res, rej) => { if (this.db) return res(this.db); const r = indexedDB.open('gtrack', 1); r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('runs', { keyPath: 'id' }); const c = d.createObjectStore('chunks', { keyPath: ['runId', 'seq'] }); c.createIndex('runId', 'runId'); }; r.onsuccess = () => { this.db = r.result; res(this.db); }; r.onerror = () => rej(r.error); }); },
+  async tx(stores, mode, fn) { const d = await this.open(); return new Promise((res, rej) => { const t = d.transaction(stores, mode); let out; Promise.resolve(fn(t)).then(v => out = v); t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); },
+  req: r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }),
+  putRun(m) { return this.tx(['runs'], 'readwrite', t => t.objectStore('runs').put(m)); },
+  putChunk(c) { return this.tx(['chunks'], 'readwrite', t => t.objectStore('chunks').put(c)); },
+  listRuns() { return this.tx(['runs'], 'readonly', t => this.req(t.objectStore('runs').getAll())); },
+  async getRun(id) {
+    return this.tx(['runs', 'chunks'], 'readonly', async t => {
+      const meta = await this.req(t.objectStore('runs').get(id));
+      const chunks = await this.req(t.objectStore('chunks').index('runId').getAll(id));
+      chunks.sort((a, b) => a.seq - b.seq);
+      let n = 0; for (const c of chunks) n += c.s.length;
+      const samples = new Float64Array(n); let o = 0; const gps = [], markers = [];
+      for (const c of chunks) { samples.set(c.s, o); o += c.s.length; gps.push(...(c.g || [])); markers.push(...(c.m || [])); }
+      return { meta, samples, gps, markers, calib: meta && meta.calib };
+    });
+  },
+  delRun(id) { return this.tx(['runs', 'chunks'], 'readwrite', async t => { t.objectStore('runs').delete(id); const keys = await this.req(t.objectStore('chunks').index('runId').getAllKeys(id)); for (const k of keys) t.objectStore('chunks').delete(k); }); }
+};
+
+// ================= 状態 =================
+const state = {
+  phase: 'start', sensors: false, demo: false, calib: null, proc: null, t0: 0,
+  last: { ax: 0, ay: 0, az: 0, yaw: 0, v: 0, G: 0, t: 0 }, gpsLast: null, gpsCnt: 0,
+  live: { t: [], ax: [], ay: [], az: [], yaw: [], v: [], G: [] },
+  trail: [], peak: newPeak(), pre: [], preG: [],
+  rec: null, auto: false, quiet: null, collector: null,
+  play: null, wake: null, frame: 0
+};
+function newPeak() { return { bins: new Float32Array(72), brake: 0, acc: 0, left: 0, right: 0, up: 0, down: 0 }; }
+function addPeak(P, ax, ay, az) {
+  const g = Math.hypot(ax, ay), a = Math.atan2(ax, ay); const k = ((Math.round(a / (Math.PI * 2) * 72) % 72) + 72) % 72;
+  if (g > P.bins[k]) P.bins[k] = g;
+  if (-ax > P.brake) P.brake = -ax; if (ax > P.acc) P.acc = ax; if (ay > P.left) P.left = ay; if (-ay > P.right) P.right = -ay;
+  if (az > P.up) P.up = az; if (-az > P.down) P.down = -az;
+}
+try { const c = JSON.parse(localStorage.getItem('gtrack.calib') || 'null'); if (c && c.R) state.calib = c; } catch (e) { }
+
+// ================= レイアウト =================
+const LAYOUTS = [['mbg', '地図+G+波形'], ['bg', 'G+波形'], ['mb', '地図+G'], ['mg', '地図+波形'], ['b', 'Gのみ'], ['g', '波形のみ'], ['m', '地図のみ'], ['gb', '波形+G']];
+const PANE = { m: $('pMap'), b: $('pBall'), g: $('pGraph') };
+const DEFSZ = { m: 1, b: 2, g: 1.15 };
+function layout() {
+  const P = $('panes'), keys = S.layout.split('');
+  P.querySelectorAll('.split').forEach(e => e.remove());
+  for (const k in PANE) PANE[k].classList.toggle('hidden', !keys.includes(k));
+  const sz = S.sizes[S.layout] || {};
+  keys.forEach((k, i) => {
+    const el = PANE[k]; P.insertBefore(el, $('hud')); el.style.flexGrow = sz[k] || DEFSZ[k];
+    if (i < keys.length - 1) { const sp = document.createElement('div'); sp.className = 'split'; sp.innerHTML = '<i></i>'; sp.dataset.a = k; sp.dataset.b = keys[i + 1]; P.insertBefore(sp, $('hud')); bindSplit(sp); }
+  });
+  if (keys.includes('m')) { ensureMap(); if (map && state.phase === 'play' && state.play && !track.getLatLngs().length) track.setLatLngs(state.play.run.gps.map(g => [g.lat, g.lon])); }
+  if (map) setTimeout(() => map.invalidateSize(), 60);
+  $('hud').classList.toggle('compact', keys[0] !== 'm');
+  $('gpsTxt').classList.toggle('hidden', state.phase === 'play');
+  dialCache = null;
+}
+function bindSplit(sp) {
+  const h = sp.firstChild;
+  h.onpointerdown = e => {
+    e.preventDefault(); h.setPointerCapture(e.pointerId);
+    const A = PANE[sp.dataset.a], B = PANE[sp.dataset.b], ha = A.clientHeight, hb = B.clientHeight, ga = +A.style.flexGrow, gb = +B.style.flexGrow, y0 = e.clientY, tot = ga + gb;
+    h.onpointermove = ev => { const na = Math.max(60, Math.min(ha + hb - 60, ha + ev.clientY - y0)); A.style.flexGrow = tot * na / (ha + hb); B.style.flexGrow = tot * (ha + hb - na) / (ha + hb); dialCache = null; if (map && sp.dataset.a === 'm' || sp.dataset.b === 'm') map && map.invalidateSize(); };
+    h.onpointerup = () => { h.onpointermove = null; const keys = S.layout.split(''); S.sizes[S.layout] = Object.fromEntries(keys.map(k => [k, +PANE[k].style.flexGrow])); saveS(); if (map) map.invalidateSize(); };
+  };
+}
+
+// ================= ツールバー =================
+function bar() {
+  const B = $('bar');
+  if (state.phase === 'play') {
+    const p = state.play;
+    B.innerHTML = `<button data-a="edit">Edit</button><button data-a="first">|&lt;</button><button data-a="rew">&lt;&lt;</button><button data-a="pp">${p && p.playing ? '❚❚' : '▶'}</button><button data-a="ff">&gt;&gt;</button><button data-a="last">&gt;|</button><button data-a="opt">Opt.</button><button data-a="mode">Mode</button>`;
+  } else {
+    const r = state.rec;
+    B.innerHTML = `<button data-a="edit">Edit</button><button data-a="rec" class="${r && !r.paused ? 'recOn' : 'rec'}">${r && !r.paused ? '■ STOP' : '● REC'}</button><button data-a="auto" class="${state.auto ? 'on' : ''}">AUTO</button><button data-a="zero">0点</button><button data-a="opt">Opt.</button><button data-a="mode">Mode</button>`;
+  }
+}
+$('bar').onclick = e => {
+  const a = e.target.closest('button')?.dataset.a; if (!a) return;
+  const p = state.play;
+  if (a === 'edit') return runsSheet();
+  if (a === 'opt') return optSheet();
+  if (a === 'mode') return modeSheet();
+  if (a === 'rec') return state.rec && !state.rec.paused ? stopRec('手動停止') : startRec(false);
+  if (a === 'auto') { state.auto = !state.auto; toast(state.auto ? `自動記録 待機中（${S.trigThr}G超で開始）` : '自動記録 OFF'); bar(); return; }
+  if (a === 'zero') return calibFlow(false);
+  if (!p) return;
+  const T = p.d.t, t0 = T[0], t1 = T[p.d.n - 1];
+  if (a === 'first') p.t = t0; if (a === 'last') p.t = t1;
+  if (a === 'rew') p.t = Math.max(t0, p.t - 5); if (a === 'ff') p.t = Math.min(t1, p.t + 5);
+  if (a === 'pp') { if (p.t >= t1) p.t = t0; p.playing = !p.playing; p.lastF = performance.now(); bar(); }
+  updMapPlay(true);
+};
+
+// ================= 地図 =================
+let map = null, carMk = null, track = null, tile = null, gateLayer = null, cmpLayer = null, follow = S.follow;
+const TILES = {
+  gsi_pale: ['https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>', 18, '国土地理院 淡色地図'],
+  gsi_std: ['https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png', '<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a>', 18, '国土地理院 標準地図'],
+  osm: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png', '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors', 19, 'OpenStreetMap 標準'],
+  carto: ['https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', '&copy; OpenStreetMap contributors &copy; CARTO', 19, 'CARTO Voyager']
+};
+const CAR = '<svg viewBox="0 0 26 46" width="26" height="46"><rect x="2" y="2" width="22" height="42" rx="8" fill="#e3231b" stroke="#5a0a07" stroke-width="2"/><rect x="5.5" y="11" width="15" height="8" rx="2.5" fill="#1c2a5c"/><rect x="5.5" y="30" width="15" height="6" rx="2" fill="#1c2a5c"/><rect x="6.5" y="20" width="13" height="9" rx="1.5" fill="#f2483e"/><rect x="4" y="3" width="5" height="3" rx="1.5" fill="#ffe9a8"/><rect x="17" y="3" width="5" height="3" rx="1.5" fill="#ffe9a8"/></svg>';
+function ensureMap() {
+  if (map) return;
+  if (!window.L) { $('map').innerHTML = '<div style="padding:60px 16px;color:#555;text-align:center">地図ライブラリを読み込めません（オフライン？）<br>Gと波形は使えます。</div>'; return; }
+  map = L.map('map', { zoomControl: false, attributionControl: true, center: [35.68, 139.76], zoom: 16 });
+  setTiles();
+  carMk = L.marker([35.68, 139.76], { icon: L.divIcon({ className: '', html: `<div id="carI" style="width:26px;height:46px;margin:-23px 0 0 -13px;filter:drop-shadow(0 2px 2px rgba(0,0,0,.5))">${CAR}</div>`, iconSize: [0, 0] }) }).addTo(map);
+  track = L.polyline([], { color: '#1f5fe0', weight: 4, opacity: .7 }).addTo(map);
+  cmpLayer = L.layerGroup().addTo(map); gateLayer = L.layerGroup().addTo(map); drawGates();
+  map.on('dragstart', () => { follow = false; });
+}
+function setTiles() { if (!map) return; if (tile) map.removeLayer(tile); const t = TILES[S.tiles] || TILES.gsi_pale; tile = L.tileLayer(t[0], { attribution: t[1], maxZoom: t[2], maxNativeZoom: Math.min(t[2], 18) }).addTo(map); }
+function drawGates() { if (!gateLayer) return; gateLayer.clearLayers(); S.gates.forEach(g => { L.circle([g.lat, g.lon], { radius: S.gateR, color: '#d6201b', weight: 2, fillOpacity: .12 }).bindTooltip(g.name, { permanent: true, direction: 'top' }).addTo(gateLayer); }); }
+function setCar(lat, lon, hdg) { if (!map || !carMk) return; carMk.setLatLng([lat, lon]); const el = document.getElementById('carI'); if (el && hdg != null && isFinite(hdg)) el.style.transform = `rotate(${hdg}deg)`; if (follow) map.panTo([lat, lon], { animate: false }); }
+$('mapMode').onclick = () => mapSheet();
+
+// ================= センサー =================
+async function startSensors(demo) {
+  state.demo = demo;
+  if (!demo) {
+    if (!window.isSecureContext) { await dlg('センサーとGPSはHTTPSで開いたページでしか使えません。READMEの手順でHTTPS公開したURLから開いてください。', [{ t: 'OK' }]); return false; }
+    try { if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') { const r = await DeviceMotionEvent.requestPermission(); if (r !== 'granted') { await dlg('モーションセンサーの使用が許可されませんでした。iPhoneの「設定 > Safari > モーションと画面の向きのアクセス」も確認してください。', [{ t: 'OK' }]); return false; } } } catch (e) { await dlg('モーションセンサーの許可要求に失敗しました: ' + e.message, [{ t: 'OK' }]); return false; }
+    window.addEventListener('devicemotion', onMotionEv);
+    if ('geolocation' in navigator) navigator.geolocation.watchPosition(onPos, err => { $('gpsTxt').textContent = 'GPS × ' + (err.code === 1 ? '未許可' : '取得不可'); }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+    setTimeout(() => { if (!state.gotMotion) dlg('加速度センサーの値が届いていません。PCのブラウザや、モーションのアクセスが無効な場合はデモモードのみ使えます。', [{ t: 'OK' }]); }, 2500);
+  } else startDemo();
+  state.sensors = true; state.t0 = nowAbs();
+  reqWake();
+  return true;
+}
+function onMotionEv(e) {
+  const a = e.accelerationIncludingGravity; if (!a || a.x == null) return;
+  state.gotMotion = true;
+  const u = e.acceleration, r = e.rotationRate || {};
+  onSample(nowAbs(), [a.x, a.y, a.z], u && u.x != null ? [u.x, u.y, u.z] : [NaN, NaN, NaN], [r.alpha || 0, r.beta || 0, r.gamma || 0]);
+}
+function onPos(p) {
+  const c = p.coords;
+  onFix(nowAbs(), { lat: c.latitude, lon: c.longitude, alt: c.altitude, spd: c.speed != null && c.speed >= 0 ? c.speed : null, hdg: c.heading != null && isFinite(c.heading) ? c.heading : null, acc: c.accuracy });
+}
+// デモ: 60Hzで模擬データを流す
+let demoTimer = null, sim = null;
+function startDemo() {
+  sim = GSim.createSim({ seed: (Date.now() % 100000) + 1 });
+  let last = nowAbs(), simT = 0;
+  demoTimer = setInterval(() => {
+    const now = nowAbs(); if (now - last > 1000) last = now - 1000 / 60; let steps = Math.min(30, Math.round((now - last) / (1000 / 60))); if (steps <= 0) return;
+    for (let k = 0; k < steps; k++) {
+      const tAbs = last + (k + 1) * 1000 / 60, o = sim.step(1 / 60);
+      onSample(tAbs, o.f, o.u, o.w);
+      if (o.gps) onFix(tAbs, o.gps);
+    }
+    last += steps * 1000 / 60;
+  }, 16);
+}
+function onSample(tAbs, f, u, w) {
+  const tr = (tAbs - state.t0) / 1000, raw = [tr, f[0], f[1], f[2], u[0], u[1], u[2], w[0], w[1], w[2]];
+  if (state.collector) state.collector(raw);
+  // プリトリガー用リングバッファ
+  state.pre.push([tAbs, ...raw.slice(1)]); const keep = tAbs - (S.trigPre + 1) * 1000; while (state.pre.length && state.pre[0][0] < keep) state.pre.shift();
+  const R = state.rec;
+  if (R && !R.paused) { R.samples.push((tAbs - R.t0) / 1000, f[0], f[1], f[2], u[0], u[1], u[2], w[0], w[1], w[2]); }
+  if (!state.proc) return;
+  const o = state.proc.step(raw); state.last = o;
+  const L = state.live; L.t.push(o.t); L.ax.push(o.ax); L.ay.push(o.ay); L.az.push(o.az); L.yaw.push(o.yaw); L.v.push(o.v); L.G.push(o.G);
+  if (L.t.length > 13000) for (const k in L) L[k].splice(0, 3000);
+  addPeak(state.peak, o.ax, o.ay, o.az);
+  // 自動記録トリガー
+  if (state.auto && !R && o.G >= S.trigThr) startRec(true);
+  if (R && R.auto && !R.paused) {
+    if (o.G < S.trigStop) { if (state.quiet == null) state.quiet = tAbs; else if (tAbs - state.quiet > S.trigHold * 1000) stopRec('自動停止'); } else state.quiet = null;
+  }
+  if (R && !R.paused && (tAbs - R.t0) > S.trigMaxMin * 60000) stopRec('最大記録時間');
+}
+function onFix(tAbs, g) {
+  const tr = (tAbs - state.t0) / 1000, fx = Object.assign({ t: tr }, g);
+  if (fx.hdg == null && state.gpsLast && C.dist(state.gpsLast, fx) > 2) fx.hdg = C.bearing(state.gpsLast, fx);
+  state.gpsLast = fx; state.gpsCnt++;
+  state.preG.push(Object.assign({ tAbs }, g)); while (state.preG.length > 2 && state.preG[1].tAbs < tAbs - (S.trigPre + 2) * 1000) state.preG.shift();
+  if (state.proc) state.proc.gps(fx);
+  const R = state.rec; if (R && !R.paused) R.gps.push(Object.assign({ t: (tAbs - R.t0) / 1000 }, g, { hdg: fx.hdg }));
+  $('gpsTxt').textContent = `GPS ±${g.acc != null ? Math.round(g.acc) : '?'}m`;
+  if (state.phase === 'live') { setCar(g.lat, g.lon, fx.hdg); if (track) { track.addLatLng([g.lat, g.lon]); const ll = track.getLatLngs(); if (ll.length > 4000) track.setLatLngs(ll.slice(-3000)); } }
+}
+function newProc() {
+  if (!state.calib) return; const old = state.proc;
+  state.proc = new C.Processor(state.calib, Object.assign(procSet(), { fsHint: old ? old.fs : 60 }));
+  if (old) { const P = state.proc; P.v = old.v; P.vGps = old.vGps; P.tFix = old.tFix; P.lastT = old.lastT; if (S.mode === old.s.mode) { P.bx = old.bx; P.by = old.by; } } // 車速・補正Bの状態を引き継ぐ
+}
+
+// ================= キャリブレーション =================
+function collect(sec, onEach) { return new Promise(res => { const arr = [], t0 = performance.now(); state.collector = raw => { arr.push(raw); const el = (performance.now() - t0) / 1000; const done = onEach ? onEach(arr, el) : el >= sec; if (done || el > (sec || 1e9)) { state.collector = null; res(arr); } }; }); }
+function calUI(t, msg, btns, val) { $('cal').classList.remove('hidden'); $('calT').textContent = t; $('calMsg').textContent = msg; $('calVal').textContent = val || ''; $('calBar').style.width = '0'; $('calBtns').innerHTML = (btns || []).map((b, i) => `<button class="btn ${b.c || ''}" data-i="${i}">${esc(b.t)}</button>`).join(''); return new Promise(res => { $('calBtns').onclick = e => { const i = e.target.dataset.i; if (i != null) res(btns[+i].v); }; if (!btns || !btns.length) res(null); }); }
+const calHide = () => $('cal').classList.add('hidden');
+async function calibFlow(withFwd, auto) {
+  if (!state.sensors) return toast('センサーが開始されていません');
+  if (!auto) { const go = await calUI('0点合わせ（静止）', 'スマホをスタンドに固定し、車を平らな場所で完全に停止させてください。\nエンジンはかけたままで構いません。\n約2秒間、車内で動かないでください。', [{ t: '開始', v: 1 }, { t: 'キャンセル', v: 0, c: 'g' }]); if (!go) return calHide(); }
+  else calUI('0点合わせ（静止）', 'デモ: 停車中のデータで自動実行します。');
+  calUI('0点合わせ（静止）', '計測中…');
+  const arr = await collect(2.0, (a, el) => { $('calBar').style.width = Math.min(100, el / 2 * 100) + '%'; return el >= 2; });
+  let c;
+  try { c = C.calibFromRest(arr, state.demo ? false : invertNow(), state.calib && state.calib.fwdMethod === 'accel' && !withFwd ? state.calib.R[0] : null); } catch (e) { await calUI('エラー', e.message, [{ t: '閉じる', v: 1 }]); return calHide(); }
+  const ang = C.calibAngles(c);
+  if (ang.std > 0.05 && !auto) {
+    const r = await calUI('揺れが大きいです', `静止中のばらつきが ${f2(ang.std, 3)} G あります（目安 0.05G 未満）。\n停車し直して再実行することをおすすめします。`, [{ t: 'やり直す', v: 1 }, { t: 'このまま使う', v: 2, c: 'g' }]);
+    if (r === 1) return calibFlow(withFwd);
+  }
+  state.calib = c; newProc(); state.peak = newPeak();
+  let msg = `完了しました。\n端末の傾き（画面と鉛直のなす角）: ${f2(ang.tiltDeg, 1)}°\n静止中のばらつき: ${f2(ang.std, 3)} G\n前方向: ${c.fwdMethod === 'keep' ? '前回の加速キャリブ結果を維持' : '端末の向きから推定（取付けが斜めだと前後/左右が混ざります）'}`;
+  let next = withFwd;
+  if (!auto && !withFwd) next = await calUI('0点合わせ 完了', msg + '\n\n前方向キャリブ（直進で加速）を行うと、取付けのヨー方向のずれも補正できます。', [{ t: '前方向キャリブへ', v: true }, { t: '完了', v: false, c: 'g' }]);
+  if (next) {
+    if (!auto) await calUI('前方向キャリブ（加速）', '安全な直線路で、まっすぐ加速してください（0.1G以上・数秒）。\nハンドルは切らないでください。', [{ t: '開始', v: 1 }]);
+    calUI('前方向キャリブ（加速）', auto ? 'デモ: 発進加速のデータで自動実行します。' : 'まっすぐ加速してください…');
+    const need = 40;
+    const acc = await collect(30, (a, el) => {
+      const r = a[a.length - 1], sg = c.invert ? -1 : 1, d = [r[1] * sg - c.f0[0], r[2] * sg - c.f0[1], r[3] * sg - c.f0[2]], z = c.R[2], dz = C.dot(d, z), h = Math.hypot(d[0] - z[0] * dz, d[1] - z[1] * dz, d[2] - z[2] * dz) / G0;
+      a.cnt = (a.cnt || 0) + (h > 0.08 ? 1 : 0); $('calVal').textContent = f2(h) + ' G'; $('calBar').style.width = Math.min(100, a.cnt / need * 100) + '%';
+      return a.cnt >= need * 2.5;
+    });
+    const c2 = C.calibForward(c, acc, 0.08);
+    if (!c2) await calUI('前方向キャリブ', '十分な加速が検出できませんでした（0.08G超が不足）。静止0点のみ適用しています。', [{ t: 'OK', v: 1 }]);
+    else {
+      const dAng = Math.acos(Math.max(-1, Math.min(1, C.dot(c.R[0], c2.R[0])))) * 180 / Math.PI;
+      state.calib = c2; newProc();
+      msg = `前方向を確定しました（推定からの補正量 ${f2(dAng, 1)}°）。`;
+      if (!auto) await calUI('キャリブレーション完了', msg + '\n\n確認: 軽くブレーキ → 玉が上へ、右カーブ → 玉が右（=Gyはマイナス）へ動けばOKです。逆なら Opt. > キャリブレーション の符号設定、または解析の「整合チェック」で自動判定できます。', [{ t: 'OK', v: 1 }]);
+    }
+  } else if (!auto) await calUI('完了', msg, [{ t: 'OK', v: 1 }]);
+  if (!state.demo) try { localStorage.setItem('gtrack.calib', JSON.stringify(state.calib)); } catch (e) { }
+  calHide();
+}
+
+// ================= 記録 =================
+async function startRec(auto) {
+  if (!state.calib) { toast('先に0点合わせをしてください'); return; }
+  if (state.phase === 'play') return;
+  const now = nowAbs();
+  const t0 = auto && state.pre.length ? (state.pre.find(p => p[0] >= now - S.trigPre * 1000) || [now])[0] : now;
+  const id = 'r' + Date.now().toString(36);
+  const R = state.rec = { id, auto, t0, samples: [], gps: [], markers: [], fS: 0, fG: 0, fM: 0, seq: 0, paused: false };
+  if (auto) {
+    for (const p of state.pre) if (p[0] >= t0) R.samples.push((p[0] - t0) / 1000, ...p.slice(1));
+    for (const g of state.preG) R.gps.push(Object.assign({}, g, { t: (g.tAbs - t0) / 1000 }));
+    R.gps.forEach(g => delete g.tAbs);
+  }
+  R.meta = { id, name: fmtDT(Date.now() - (now - t0)) + (auto ? ' AUTO' : ''), start: Date.now() - (now - t0), status: 'recording', calib: state.calib, vehicle: S.vehicle, condition: S.condition, notes: '', place: '', demo: state.demo, app: 'G track ' + VER, set: procSet() };
+  await DB.putRun(R.meta).catch(e => toast('保存エラー: ' + e.message));
+  R.timer = setInterval(() => flushRec(), 3000);
+  state.quiet = null; reqWake(); bar(); toast(auto ? `自動記録開始（${S.trigPre}秒前から）` : '記録開始');
+}
+async function flushRec(status, Rin) {
+  const R = Rin || state.rec; if (!R) return;
+  const c = { runId: R.id, seq: R.seq, s: R.samples.slice(R.fS), g: R.gps.slice(R.fG), m: R.markers.slice(R.fM) };
+  if (c.s.length || c.g.length || c.m.length) { R.seq++; R.fS = R.samples.length; R.fG = R.gps.length; R.fM = R.markers.length; }
+  R.meta.n = R.samples.length / NS; R.meta.dur = R.samples.length ? R.samples[R.samples.length - NS] : 0; if (status) R.meta.status = status;
+  try { if (c.s.length || c.g.length || c.m.length) await DB.putChunk(c); await DB.putRun(R.meta); } catch (e) { toast('自動保存エラー: ' + e.message); }
+}
+async function stopRec(why) {
+  const R = state.rec; if (!R) return; clearInterval(R.timer); state.rec = null; bar();
+  await flushRec('done', R);
+  try {
+    const run = { samples: R.samples, gps: R.gps, calib: R.meta.calib };
+    const d = C.processRun(run, procSet()); R.meta.sum = summary(d, R.gps); R.meta.fs = d.fs;
+    if (R.gps.length) { R.meta.lat = R.gps[0].lat; R.meta.lon = R.gps[0].lon; }
+    await DB.putRun(R.meta);
+    if (S.geocode && R.gps.length && !R.meta.demo) geocode(R.meta);
+  } catch (e) { console.warn(e); }
+  toast(`保存しました（${why} / ${f2(R.meta.dur, 1)}秒）`);
+}
+function summary(d, gps) {
+  const P = newPeak(); let vmax = 0; for (let i = 0; i < d.n; i++) { addPeak(P, d.ax[i], d.ay[i], d.az[i]); if (d.v[i] > vmax) vmax = d.v[i]; }
+  return { brake: P.brake, acc: P.acc, left: P.left, right: P.right, up: P.up, down: P.down, vmax: vmax * 3.6, n: d.n, gps: gps.length };
+}
+async function geocode(meta) {
+  try { const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=ja&lat=${meta.lat}&lon=${meta.lon}`); const j = await r.json(); if (j && j.display_name) { meta.place = j.display_name.split(',').slice(0, 3).join(','); await DB.putRun(meta); } } catch (e) { }
+}
+function addMarker(label) {
+  const R = state.rec; if (!R || R.paused) return toast('記録中のみマーカーを付けられます');
+  R.markers.push({ t: (nowAbs() - R.t0) / 1000, label }); toast('マーカー: ' + label);
+}
+// 画面OFF・アプリ切替: 即保存して一時停止 → 復帰時に再開/終了を選択
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden) { if (state.rec && !state.rec.paused) { state.rec.paused = true; await flushRec('interrupted'); } return; }
+  reqWake();
+  const R = state.rec;
+  if (R && R.paused) {
+    const r = await dlg(`記録「${R.meta.name}」は画面OFF/アプリ切替で一時停止し、そこまで自動保存しました。`, [{ t: '続きから再開', v: 1 }, { t: '終了して保存', v: 2, c: 'g' }]);
+    if (r === 1) { R.paused = false; R.markers.push({ t: (nowAbs() - R.t0) / 1000, label: '再開' }); R.meta.status = 'recording'; bar(); toast('記録を再開しました（中断区間は空白）'); }
+    else await stopRec('中断後に終了');
+  }
+});
+window.addEventListener('pagehide', () => { if (state.rec) flushRec('interrupted'); });
+async function recoverRuns() {
+  try { const runs = await DB.listRuns(); const bad = runs.filter(r => r.status !== 'done'); for (const m of bad) { m.status = 'done'; m.recovered = true; await DB.putRun(m); } if (bad.length) toast(`前回中断した記録 ${bad.length} 件を保存済みとして復元しました`, 4000); } catch (e) { }
+}
+async function reqWake() { if (!S.wakeLock || !('wakeLock' in navigator) || !state.sensors) return; try { if (!state.wake || state.wake.released) state.wake = await navigator.wakeLock.request('screen'); } catch (e) { } }
+
+// ================= 描画: Gボール =================
+let dialCache = null;
+const FONT = '"Arial Rounded MT Bold","Arial Black","Helvetica Neue",Arial,sans-serif';
+function fit(c) { const w = c.clientWidth, h = c.clientHeight; if (c.width !== Math.round(w * DPR) || c.height !== Math.round(h * DPR)) { c.width = Math.round(w * DPR); c.height = Math.round(h * DPR); return true; } return false; }
+// HUDが上に重なる場合はその高さを避けて配置
+const hudTop = k => $('hud').classList.contains('compact') && S.layout[0] === k ? $('hud').offsetHeight : 0;
+function geo(W, H) { const top = hudTop('b'), h = H - top, D = Math.min(W * 0.985, h * 0.985), Ro = D / 2; return { cx: W / 2, cy: top + h / 2, Ro, Ri: Ro * 0.73, top }; }
+function arcText(x, txt, ang, r, cx, cy) {
+  const w = [...txt].map(ch => x.measureText(ch).width), tot = w.reduce((a, b) => a + b, 0) * 1.04;
+  let acc = -tot / 2;
+  [...txt].forEach((ch, i) => { const a = ang + (acc + w[i] * 0.52) / r; x.save(); x.translate(cx + r * Math.cos(a), cy + r * Math.sin(a)); x.rotate(a + Math.PI / 2); x.fillText(ch, 0, 0); x.restore(); acc += w[i] * 1.04; });
+}
+function buildDial(W, H) {
+  const oc = document.createElement('canvas'); oc.width = W * DPR; oc.height = H * DPR; const x = oc.getContext('2d'); x.scale(DPR, DPR);
+  const { cx, cy, Ro, Ri } = geo(W, H);
+  // 外周の白リング
+  let g = x.createRadialGradient(cx, cy, Ri, cx, cy, Ro); g.addColorStop(0, '#e2e2e2'); g.addColorStop(0.12, '#fbfbfb'); g.addColorStop(0.9, '#ffffff'); g.addColorStop(1, '#e9e9e9');
+  x.fillStyle = g; x.beginPath(); x.arc(cx, cy, Ro, 0, 7); x.fill();
+  // 内側の同心円（外→内）
+  x.save(); x.shadowColor = 'rgba(0,0,0,.55)'; x.shadowBlur = Ro * 0.05; x.fillStyle = '#0a1b34'; x.beginPath(); x.arc(cx, cy, Ri, 0, 7); x.fill(); x.restore();
+  x.save(); x.shadowColor = 'rgba(0,0,0,.35)'; x.shadowBlur = Ro * 0.03; x.fillStyle = '#7891a7'; x.beginPath(); x.arc(cx, cy, Ri * 0.75, 0, 7); x.fill();
+  x.fillStyle = '#8ca5ba'; x.beginPath(); x.arc(cx, cy, Ri * 0.5, 0, 7); x.fill(); x.restore();
+  // リングの文字
+  const rw = Ro - Ri;
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.font = `900 ${rw * 0.24}px ${FONT}`; x.fillStyle = '#1a4fc4';
+  arcText(x, 'BRAKE', -Math.PI / 2, Ri + rw * 0.33, cx, cy);
+  arcText(x, 'ACCELERATION', Math.PI / 2, Ri + rw * 0.33, cx, cy);
+  x.font = `900 ${rw * 0.2}px ${FONT}`;
+  arcText(x, 'STEERING', Math.PI, Ri + rw * 0.4, cx, cy); arcText(x, 'STEERING', 0, Ri + rw * 0.4, cx, cy);
+  x.font = `900 ${rw * 0.34}px ${FONT}`; x.fillStyle = '#d8251d';
+  for (const a of [-3, -1, 1, 3]) arcText(x, 'Gtrack', a * Math.PI / 4, Ri + rw * 0.52, cx, cy);
+  // 赤い三角（左右=STEERING, 上=BRAKE）
+  x.fillStyle = '#e0301f';
+  const tri = (a, r0, len, wid) => { const c = Math.cos(a), s = Math.sin(a), px = -s, py = c; x.beginPath(); x.moveTo(cx + c * (r0 + len), cy + s * (r0 + len)); x.lineTo(cx + c * r0 + px * wid, cy + s * r0 + py * wid); x.lineTo(cx + c * r0 - px * wid, cy + s * r0 - py * wid); x.closePath(); x.fill(); };
+  tri(Math.PI, Ri + rw * 0.66, rw * 0.3, rw * 0.22); tri(0, Ri + rw * 0.66, rw * 0.3, rw * 0.22);
+  x.save(); x.beginPath(); x.arc(cx, cy, Ri + rw * 0.08, -Math.PI / 2 - 0.12, -Math.PI / 2 + 0.12); x.lineWidth = rw * 0.08; x.strokeStyle = '#e0301f'; x.stroke(); x.restore();
+  // 中央ロゴ
+  x.fillStyle = '#d8251d'; x.font = `900 ${Ri * 0.36}px ${FONT}`; x.fillText('G', cx, cy - Ri * 0.06);
+  x.font = `900 ${Ri * 0.15}px ${FONT}`; x.fillText('track', cx, cy + Ri * 0.2);
+  // 目盛り（黄）
+  const lab = v => (Math.round(v * 100) / 100).toString().replace(/^0(?=\.)/, '0');
+  const fs1 = Ri * 0.085;
+  for (const fr of [0.5, 0.75, 1]) {
+    const rr = Ri * fr - Ri * 0.125, t = lab(S.maxG * fr);
+    for (const [ax, rot] of [[0, Math.PI / 2], [Math.PI, -Math.PI / 2], [Math.PI / 2, Math.PI], [-Math.PI / 2, 0]]) {
+      x.save(); x.translate(cx + rr * Math.cos(ax), cy + rr * Math.sin(ax)); x.rotate(rot);
+      x.font = `900 ${fs1}px ${FONT}`; const w1 = x.measureText(t).width; x.font = `900 ${fs1 * 0.62}px ${FONT}`; const w2 = x.measureText('G').width;
+      x.fillStyle = '#f2de1b'; x.textAlign = 'left';
+      x.font = `900 ${fs1}px ${FONT}`; x.fillText(t, -(w1 + w2) / 2, 0); x.font = `900 ${fs1 * 0.62}px ${FONT}`; x.fillText('G', -(w1 + w2) / 2 + w1 + 1, fs1 * 0.12);
+      x.restore();
+    }
+  }
+  return { oc, W, H, maxG: S.maxG };
+}
+function ballPos(gm, ax, ay) { const { cx, cy, Ri } = gm; let px = ay / S.maxG, py = ax / S.maxG; const r = Math.hypot(px, py); if (r > 1) { px /= r; py /= r; } return [cx + px * Ri, cy + py * Ri]; }
+function drawBall(cur, cmps, peak) {
+  const c = $('cBall'); if (!c.offsetParent) return; fit(c);
+  const W = c.clientWidth, H = c.clientHeight, x = c.getContext('2d');
+  if (!dialCache || dialCache.W !== W || dialCache.H !== H || dialCache.maxG !== S.maxG || dialCache.top !== hudTop('b')) { dialCache = buildDial(W, H); dialCache.top = hudTop('b'); }
+  x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, c.width, c.height); x.drawImage(dialCache.oc, 0, 0); x.scale(DPR, DPR);
+  const gm = geo(W, H), br = gm.Ri * 0.17;
+  // ピーク外周（摩擦円の最大値）: 方向別最大値の点群の凸包で描く
+  if (S.showPeak && peak) {
+    const pts = [[gm.cx, gm.cy]];
+    for (let k = 0; k < 72; k++) { const g = peak.bins[k]; if (g > 0.01) { const a = k / 72 * Math.PI * 2; pts.push(ballPos(gm, g * Math.sin(a), g * Math.cos(a))); } }
+    if (pts.length > 2) {
+      pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+      const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]), lo = [], up = [];
+      for (const p of pts) { while (lo.length > 1 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+      for (const p of pts.slice().reverse()) { while (up.length > 1 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+      const hull = lo.slice(0, -1).concat(up.slice(0, -1));
+      x.beginPath(); hull.forEach((p, i) => i ? x.lineTo(p[0], p[1]) : x.moveTo(p[0], p[1])); x.closePath();
+      x.fillStyle = 'rgba(255,230,80,.12)'; x.fill(); x.strokeStyle = 'rgba(255,232,90,.85)'; x.lineWidth = 1.5; x.setLineDash([5, 4]); x.stroke(); x.setLineDash([]);
+    }
+  }
+  // 比較の玉
+  (cmps || []).forEach(cm => { const [px, py] = ballPos(gm, cm.ax, cm.ay); x.beginPath(); x.arc(px, py, br * 0.75, 0, 7); x.fillStyle = cm.color + 'aa'; x.fill(); x.lineWidth = 2; x.strokeStyle = '#000'; x.stroke(); });
+  // 軌跡
+  const tr = state.trail, n = tr.length;
+  for (let i = 0; i < n; i++) { const [px, py] = ballPos(gm, tr[i][0], tr[i][1]); x.beginPath(); x.arc(px, py, br * 0.5, 0, 7); x.fillStyle = `rgba(244,160,50,${0.35 + 0.5 * i / n})`; x.fill(); x.lineWidth = 2; x.strokeStyle = 'rgba(200,40,210,.85)'; x.stroke(); }
+  // 玉
+  const [bx, by] = ballPos(gm, cur.ax, cur.ay);
+  x.save(); x.shadowColor = 'rgba(0,0,0,.55)'; x.shadowBlur = br * 0.5; x.shadowOffsetY = br * 0.15;
+  const g = x.createRadialGradient(bx - br * 0.35, by - br * 0.4, br * 0.05, bx, by, br); g.addColorStop(0, '#fff6e6'); g.addColorStop(0.18, '#f6a24a'); g.addColorStop(0.7, '#e07320'); g.addColorStop(1, '#a84b10');
+  x.fillStyle = g; x.beginPath(); x.arc(bx, by, br, 0, 7); x.fill(); x.restore();
+}
+
+// ================= 描画: 波形 =================
+const CH = { spd: ['#f2e23a', '速度'], G: ['#1010ff', 'G'], yaw: ['#e23be2', 'ヨー'], gx: ['#41d641', 'Gx'], gy: ['#4aa3ff', 'Gy'], gz: ['#34d1d8', 'Gz'] };
+function chVal(d, k, i) { return k === 'spd' ? d.v[i] * 3.6 : k === 'G' ? d.G[i] : k === 'yaw' ? d.yaw[i] : k === 'gx' ? d.ax[i] : k === 'gy' ? d.ay[i] : d.az[i]; }
+function chY(k, v, H) { const gm = gGraphMax(); if (k === 'spd') return H - v / S.spdMax * H * 0.95; if (k === 'G') return H - v / gm * H; if (k === 'yaw') return H / 2 - v / S.yawMax * H / 2; return H / 2 - v / gm * H / 2; }
+function series(x, d, k, i0, i1, ts, span, W, H, off, dashed, color) {
+  const cols = new Map();
+  for (let i = i0; i <= i1; i++) { const px = Math.round((d.t[i] - off - ts) / span * W); const v = chVal(d, k, i); const c = cols.get(px); if (!c) cols.set(px, [v, v]); else { if (v < c[0]) c[0] = v; if (v > c[1]) c[1] = v; } }
+  const keys = [...cols.keys()].sort((a, b) => a - b); if (!keys.length) return;
+  x.strokeStyle = color || CH[k][0]; x.setLineDash(dashed ? [7, 5] : []); x.lineWidth = dashed ? 1.6 : 2;
+  if (k === 'G' && !dashed) { x.beginPath(); x.moveTo(keys[0], H); for (const px of keys) x.lineTo(px, chY(k, cols.get(px)[1], H)); x.lineTo(keys[keys.length - 1], H); x.closePath(); x.fillStyle = '#0000ff'; x.fill(); x.setLineDash([]); return; }
+  x.beginPath(); keys.forEach((px, j) => { const [a, b] = cols.get(px); const ya = chY(k, a, H), yb = chY(k, b, H); j ? x.lineTo(px, ya) : x.moveTo(px, ya); if (yb !== ya) x.lineTo(px, yb); }); x.stroke(); x.setLineDash([]);
+}
+function drawGraph() {
+  const c = $('cGraph'); if (!c.offsetParent) return; fit(c);
+  const W = c.clientWidth, H = c.clientHeight, x = c.getContext('2d'); x.setTransform(DPR, 0, 0, DPR, 0, 0);
+  x.fillStyle = '#000'; x.fillRect(0, 0, W, H);
+  const cell = H / 10; x.strokeStyle = '#1e7a1e'; x.lineWidth = 1.4; x.beginPath();
+  for (let y = cell; y < H; y += cell) { x.moveTo(0, Math.round(y) + .5); x.lineTo(W, Math.round(y) + .5); }
+  for (let px = cell; px < W; px += cell) { x.moveTo(Math.round(px) + .5, 0); x.lineTo(Math.round(px) + .5, H); }
+  x.stroke();
+  let d, tc, ts, span = S.span, cmps = [], marks = [], head = '', el = 0, cursor;
+  if (state.phase === 'play' && state.play) { const p = state.play; d = p.d; tc = p.t; if (S.span > 0) { span = S.span; ts = tc - span / 2; cursor = W / 2; } else { span = (d.t[d.n - 1] - d.t[0]) * 1.02 || 1; ts = d.t[0] - span * 0.01; cursor = (tc - ts) / span * W; } cmps = p.cmp; marks = p.run.markers || []; const g = C.gpsAt(p.run.gps, tc); const nm = p.run.meta.name.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s*/, ''); head = `${fmtDT(p.run.meta.start + tc * 1000)} ${g && g.alt != null ? '(' + Math.round(g.alt) + 'm)' : ''}${nm ? '- ' + nm : ''}`; el = tc - d.t[0]; }
+  else { const L = state.live; d = { t: L.t, ax: L.ax, ay: L.ay, az: L.az, yaw: L.yaw, v: L.v, G: L.G, n: L.t.length }; if (!d.n) return; span = S.span > 0 ? S.span : 30; tc = d.t[d.n - 1]; ts = tc - span; cursor = W - 2; head = `${fmtDT(Date.now())} ${state.gpsLast && state.gpsLast.alt != null ? '(' + Math.round(state.gpsLast.alt) + 'm)' : ''}- ${state.demo ? 'DEMO' : 'LIVE'}`; el = state.rec ? (nowAbs() - state.rec.t0) / 1000 : tc; }
+  // 自動トリガー閾値（赤破線）
+  const ty = chY('G', S.trigThr, H); x.strokeStyle = '#d62020'; x.setLineDash([4, 4]); x.lineWidth = 1.5; x.beginPath(); x.moveTo(0, ty); x.lineTo(W, ty); x.stroke(); x.setLineDash([]);
+  const order = ['G', 'gx', 'gy', 'gz', 'yaw', 'spd'];
+  for (const cm of cmps) { const i0 = Math.max(0, C.bisect(cm.d.t, ts + cm.off) - 1), i1 = Math.min(cm.d.n - 1, C.bisect(cm.d.t, ts + span + cm.off) + 1); for (const k of order) if (S.gch[k]) series(x, cm.d, k, i0, i1, ts, span, W, H, cm.off, true, k === 'G' ? cm.color : null); }
+  const i0 = Math.max(0, C.bisect(d.t, ts) - 1), i1 = Math.min(d.n - 1, C.bisect(d.t, ts + span) + 1);
+  for (const k of order) if (S.gch[k]) series(x, d, k, i0, i1, ts, span, W, H, 0, false);
+  // マーカー
+  x.font = '600 11px -apple-system,sans-serif'; x.textBaseline = 'top';
+  for (const m of marks) { const px = (m.t - ts) / span * W; if (px < 0 || px > W) continue; x.strokeStyle = '#fff'; x.setLineDash([2, 3]); x.beginPath(); x.moveTo(px, 20); x.lineTo(px, H); x.stroke(); x.setLineDash([]); x.fillStyle = '#ffe27a'; x.fillText(m.label, px + 3, 22); }
+  // カーソル
+  x.strokeStyle = '#c81414'; x.lineWidth = 3; x.beginPath(); x.moveTo(cursor, 0); x.lineTo(cursor, H); x.stroke();
+  // ヘッダ
+  const hy = hudTop('g'); x.translate(0, hy);
+  x.textBaseline = 'top'; x.font = `700 ${Math.max(13, Math.min(19, W / 26))}px "Arial Rounded MT Bold","Helvetica Neue",sans-serif`;
+  const hf = x.font, et = fmtEl(el); x.font = `700 ${Math.max(16, Math.min(24, W / 20))}px "Arial Rounded MT Bold","Helvetica Neue",sans-serif`; const ew = x.measureText(et).width; x.font = hf;
+  let hd = head; while (hd.length > 8 && x.measureText(hd).width > W - ew - 20) hd = hd.slice(0, -2); if (hd !== head) hd += '…';
+  x.fillStyle = '#5cf05c'; x.fillText(hd, 5, 14); x.font = `700 ${Math.max(16, Math.min(24, W / 20))}px "Arial Rounded MT Bold","Helvetica Neue",sans-serif`;
+  x.lineWidth = 3; x.strokeStyle = '#000'; x.strokeText(et, W - ew - 6, 12); x.fillStyle = '#fff'; x.fillText(et, W - ew - 6, 12);
+  if (cmps.length) { x.font = '600 11px -apple-system,sans-serif'; cmps.forEach((cm, j) => { x.fillStyle = cm.color; x.fillText(`┄ 比較${j + 1}: ${cm.name}  (${cm.off >= 0 ? '+' : ''}${f2(cm.off)}s)`, 6, 40 + j * 14); }); }
+}
+// 再生時のドラッグでシーク / ダブルタップで表示幅切替
+{
+  const c = $('cGraph'); let sx = null, st = 0, lastTap = 0;
+  c.addEventListener('pointerdown', e => { const now = Date.now(); if (now - lastTap < 300) { const sp = [10, 30, 60, 120, 0]; S.span = sp[(sp.indexOf(S.span) + 1) % sp.length]; saveS(); toast('表示幅: ' + (S.span ? S.span + '秒' : '全体')); } lastTap = now; if (state.phase !== 'play') return; sx = e.clientX; st = state.play.t; c.setPointerCapture(e.pointerId); });
+  c.addEventListener('pointermove', e => { if (sx == null || !state.play) return; const p = state.play, span = S.span > 0 ? S.span : (p.d.t[p.d.n - 1] - p.d.t[0]); p.t = Math.max(p.d.t[0], Math.min(p.d.t[p.d.n - 1], st - (e.clientX - sx) / c.clientWidth * span)); updMapPlay(); });
+  c.addEventListener('pointerup', () => { sx = null; });
+}
+$('graphBtn').onclick = () => graphSheet();
+$('peakBtn').onclick = () => { if (state.phase === 'play') return toast('再生中は記録全体のピークを表示しています'); state.peak = newPeak(); toast('ピークをリセットしました'); };
+
+// ================= HUD・ループ =================
+function hud(v) {
+  const set = (id, val, u) => { $(id).innerHTML = `${f2(val)}<small>${u}</small>`; };
+  set('vG', v.G, 'G'); set('vX', v.ax, 'G'); set('vY', v.ay, 'G'); set('vZ', v.az, 'G'); set('vW', v.yaw, 'rad/s');
+  $('rowZ').classList.toggle('hidden', !S.showGz);
+  $('spd').innerHTML = `${f2(v.v * 3.6, 1)}<small>km/h</small>`;
+  const ch = $('chip'), R = state.rec;
+  if (state.phase === 'play') { ch.textContent = state.play.playing ? `▶ ×${S.playRate}` : 'PLAY'; ch.className = ''; }
+  else if (R && !R.paused) { ch.textContent = `● REC ${fmtEl((nowAbs() - R.t0) / 1000).slice(0, 5)}`; ch.className = 'rec'; }
+  else if (state.auto) { ch.textContent = 'AUTO待機'; ch.className = 'arm'; }
+  else { ch.textContent = state.demo ? 'DEMO' : (state.calib ? 'LIVE' : '0点未設定'); ch.className = ''; }
+  const P = state.phase === 'play' ? state.play.peak : state.peak;
+  $('peakTxt').innerHTML = `MAX 制動 ${f2(P.brake)} / 加速 ${f2(P.acc)}<br>左 ${f2(P.left)} / 右 ${f2(P.right)} G`;
+}
+function valAt(d, t) { const i = Math.max(0, Math.min(d.n - 1, C.bisect(d.t, t))); return { ax: d.ax[i], ay: d.ay[i], az: d.az[i], yaw: d.yaw[i], v: d.v[i], G: d.G[i], i }; }
+let lastMapUpd = 0;
+function updMapPlay(force) {
+  const p = state.play; if (!p || !map) return; const now = performance.now(); if (!force && now - lastMapUpd < 100) return; lastMapUpd = now;
+  const g = C.gpsAt(p.run.gps, p.t); if (g) setCar(g.lat, g.lon, g.hdg);
+}
+function loop(ts) {
+  requestAnimationFrame(loop);
+  if (state.phase === 'start' || !$('sheet').classList.contains('hidden')) return;
+  state.frame++;
+  let cur, cmps = [], peak;
+  if (state.phase === 'play' && state.play) {
+    const p = state.play;
+    if (p.playing) { const dt = (ts - (p.lastF || ts)) / 1000; p.t += dt * S.playRate; if (p.t >= p.d.t[p.d.n - 1]) { p.t = p.d.t[p.d.n - 1]; p.playing = false; bar(); } }
+    p.lastF = ts;
+    cur = valAt(p.d, p.t);
+    // 軌跡は記録データから再構成（約0.47秒分）
+    state.trail = []; const dtr = 2 / 60; for (let k = S.trailLen; k >= 1; k--) { const v = valAt(p.d, p.t - k * dtr); state.trail.push([v.ax, v.ay]); }
+    cmps = p.cmp.map(cm => Object.assign(valAt(cm.d, p.t + cm.off), { color: cm.color }));
+    peak = p.peak; updMapPlay();
+  } else {
+    cur = state.last; peak = state.peak;
+    if (state.frame % 2 === 0) { state.trail.push([cur.ax, cur.ay]); while (state.trail.length > S.trailLen) state.trail.shift(); }
+  }
+  drawBall(cur, cmps, peak); drawGraph(); hud(cur);
+}
+
+// ================= 再生 =================
+async function loadRun(id) {
+  const r = await DB.getRun(id); if (!r.meta) throw new Error('記録が見つかりません');
+  r.calib = r.meta.calib; if (r.samples.length < NS * 10) throw new Error('データが短すぎます');
+  return r;
+}
+function procRun(r) { const d = C.processRun(r, procSet()); const P = newPeak(); for (let i = 0; i < d.n; i++) addPeak(P, d.ax[i], d.ay[i], d.az[i]); return { d, peak: P }; }
+async function playRun(id, cmpIds) {
+  try {
+    const run = await loadRun(id); const { d, peak } = procRun(run);
+    state.play = { run, d, peak, t: d.t[0], playing: false, cmp: [] };
+    const cols = ['#ffffff', '#ff9b3d', '#5ee0ff'];
+    for (const [j, cid] of (cmpIds || []).entries()) { const cr = await loadRun(cid); state.play.cmp.push({ id: cid, run: cr, d: procRun(cr).d, off: 0, color: cols[j % 3], name: cr.meta.name }); }
+    state.phase = 'play'; $('start').classList.add('hidden'); $('backBtn').classList.remove('hidden');
+    closeSheet(); bar(); layout();
+    if (map) {
+      const ll = run.gps.map(g => [g.lat, g.lon]); track.setLatLngs(ll); cmpLayer.clearLayers();
+      state.play.cmp.forEach(cm => L.polyline(cm.run.gps.map(g => [g.lat, g.lon]), { color: cm.color === '#ffffff' ? '#444' : cm.color, weight: 3, dashArray: '6 6' }).addTo(cmpLayer));
+      if (ll.length > 1) { setTimeout(() => { map.invalidateSize(); map.fitBounds(track.getBounds(), { padding: [20, 20] }); }, 80); follow = false; }
+    }
+    updMapPlay(true);
+  } catch (e) { toast('読み込みエラー: ' + e.message, 4000); }
+}
+function reprocessPlay() { const p = state.play; if (!p) return; const r = procRun(p.run); p.d = r.d; p.peak = r.peak; p.cmp.forEach(cm => cm.d = procRun(cm.run).d); }
+$('backBtn').onclick = () => {
+  state.play = null; $('backBtn').classList.add('hidden'); if (track) track.setLatLngs([]); if (cmpLayer) cmpLayer.clearLayers(); follow = S.follow;
+  if (state.sensors) { state.phase = 'live'; bar(); layout(); } else { state.phase = 'start'; $('start').classList.remove('hidden'); }
+};
+
+// ================= シート: 記録一覧 =================
+async function runsSheet() {
+  let runs = []; try { runs = await DB.listRuns(); } catch (e) { toast('保存領域を開けません: ' + e.message); }
+  runs.sort((a, b) => b.start - a.start);
+  let est = ''; try { const q = await navigator.storage.estimate(); est = `使用量 ${(q.usage / 1e6).toFixed(1)}MB / 上限目安 ${(q.quota / 1e6).toFixed(0)}MB`; } catch (e) { }
+  const item = m => { const s = m.sum || {}; return `<div class="run"><input type="checkbox" data-sel="${esc(m.id)}"><div class="info"><div class="nm">${esc(m.name)}${m.demo ? '（デモ）' : ''}${m.recovered ? '（中断復元）' : ''}</div>
+    <div class="sub">${fmtDT(m.start)} ・ ${f2(m.dur || 0, 1)}秒 ・ ${m.fs ? f2(m.fs, 0) + 'Hz' : ''} ${m.place ? '・' + esc(m.place) : ''}</div>
+    <div class="sub">制動 ${f2(s.brake)} / 加速 ${f2(s.acc)} / 左 ${f2(s.left)} / 右 ${f2(s.right)} G ・ 最高 ${f2(s.vmax || 0, 0)}km/h ${m.vehicle ? '・' + esc(m.vehicle) : ''}</div>
+    <div class="acts"><button data-a="play" data-id="${esc(m.id)}">再生</button><button data-a="ana" data-id="${esc(m.id)}">解析</button><button data-a="csv" data-id="${esc(m.id)}">CSV出力</button><button data-a="meta" data-id="${esc(m.id)}">名前・情報</button><button data-a="del" data-id="${esc(m.id)}" style="color:#c01">削除</button></div></div></div>`; };
+  openSheet('記録データ', `${state.play ? `<div class="grp"><div class="btns"><button class="btn" id="anaCur">再生中の記録を解析（区間・FFT・整合チェック）</button></div></div>` : ''}<div class="grp"><div class="btns"><button class="btn" id="cmpGo">選択した記録を重ね比較</button></div><div class="muted">チェックした1つ目が基準、2つ目以降（最大3つ）が点線で重なります。</div></div>
+    <div class="grp runs">${runs.length ? runs.map(item).join('') : '<p class="muted">まだ記録がありません。計測画面の「● REC」または「AUTO」で記録できます。</p>'}</div>
+    <div class="grp"><h3>バックアップ</h3><div class="btns"><button class="btn g" id="bkOut">全データを書き出し(JSON)</button><label class="btn g">読み込み<input type="file" id="bkIn" accept=".json,application/json" hidden></label></div><div class="muted">${esc(est)}<br>データはこの端末のブラウザ内に保存されます。Safariの履歴・Webサイトデータを消すと消えるため、大事な記録はCSVやバックアップで書き出してください。</div></div>`, B => {
+    B.onclick = async e => {
+      const b = e.target.closest('button'); if (!b) return; const id = b.dataset.id, a = b.dataset.a;
+      if (b.id === 'cmpGo') { const sel = [...B.querySelectorAll('[data-sel]:checked')].map(x => x.dataset.sel); if (sel.length < 2) return toast('2つ以上選んでください'); return playRun(sel[0], sel.slice(1, 4)); }
+      if (b.id === 'bkOut') return backupOut(runs);
+      if (b.id === 'anaCur') return anaSheet();
+      if (state.rec && state.rec.id === id) return toast('記録中のデータです。停止してから操作してください');
+      if (a === 'play') return playRun(id);
+      if (a === 'ana') { if (!state.play || state.play.run.meta.id !== id) await playRun(id); return anaSheet(); }
+      if (a === 'csv') return exportCSV(id);
+      if (a === 'meta') return editMeta(runs.find(r => r.id === id));
+      if (a === 'del') { const ok = await dlg('この記録を削除しますか？元に戻せません。', [{ t: '削除', v: 1, c: 'r' }, { t: 'キャンセル', v: 0, c: 'g' }]); if (ok) { await DB.delRun(id); runsSheet(); } }
+    };
+    $('bkIn').onchange = e => backupIn(e.target.files[0]);
+  });
+}
+async function editMeta(m) {
+  const html = `<div style="display:grid;gap:8px;margin-top:8px">${[['name', '名前'], ['vehicle', '車両'], ['condition', '条件（路面・タイヤ・積載など）'], ['notes', 'メモ'], ['place', '場所']].map(([k, l]) => `<label style="font-size:13px;color:#555">${l}<input type="text" id="mt_${k}" value="${esc(m[k] || '')}" style="width:100%;max-width:none"></label>`).join('')}</div>`;
+  const r = await dlg('記録の情報（CSVのヘッダに入ります）', [{ t: '保存', v: 1, read: () => Object.fromEntries(['name', 'vehicle', 'condition', 'notes', 'place'].map(k => [k, $('mt_' + k).value])) }, { t: 'キャンセル', v: 0, c: 'g' }], html);
+  if (r && typeof r === 'object') { Object.assign(m, r); await DB.putRun(m); runsSheet(); }
+}
+
+// ================= CSV・バックアップ =================
+function csvCell(v) { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+async function exportCSV(id) {
+  try { await exportCSV_(id); } catch (e) { toast('CSV出力できません: ' + e.message, 3500); }
+}
+async function exportCSV_(id) {
+  const run = await loadRun(id), m = run.meta, d = C.processRun(run, procSet()), c = run.calib;
+  const st = new Date(m.start), tz = -st.getTimezoneOffset(), tzs = `${tz >= 0 ? '+' : '-'}${pad(Math.abs(tz) / 60)}:${pad(Math.abs(tz) % 60)}`;
+  const modeTxt = { raw: 'raw (zero offset only; includes gravity components of grade/cant/roll)', A: 'A (OS sensor-fusion gravity removal)', B: `B (kinematic complementary: Gx->dV/dt, Gy->V*yaw, cutoff ${S.bfc}Hz)` }[S.mode];
+  const H = [['# G track CSV', VER], ['# run_name', m.name], ['# start_local', fmtDT(m.start) + ' (UTC' + tzs + ')'], ['# start_epoch_ms', m.start], ['# duration_s', f2(m.dur, 3)],
+  ['# place', m.place || ''], ['# start_lat', m.lat ?? ''], ['# start_lon', m.lon ?? ''], ['# vehicle', m.vehicle || ''], ['# condition', m.condition || ''], ['# notes', m.notes || ''],
+  ['# sampling_hz_mean', f2(d.fs, 2)], ['# samples', d.n], ['# gps_fixes', run.gps.length],
+  ['# axes', 'ISO 8855 vehicle axes: x forward / y left / z up. Gx>0 acceleration, Gx<0 braking, Gy>0 leftward (left turn), yaw>0 counter-clockwise (left)'],
+  ['# correction_mode', modeTxt], ['# lowpass', S.filter === 'none' ? 'none' : `${S.filter} fc=${S.fc}Hz ${S.zeroPhase ? 'zero-phase (forward-backward)' : 'causal'}`],
+  ['# sign_flips', `x:${S.flipX} y:${S.flipY} yaw:${S.flipYaw}`], ['# sensor_invert', c.invert],
+  ['# calib_R_row_x (device->vehicle)', c.R[0].map(v => v.toFixed(6)).join(' ')], ['# calib_R_row_y', c.R[1].map(v => v.toFixed(6)).join(' ')], ['# calib_R_row_z', c.R[2].map(v => v.toFixed(6)).join(' ')],
+  ['# calib_f0_m_s2', c.f0.map(v => v.toFixed(4)).join(' ')], ['# calib_gyro_bias_deg_s', c.w0.map(v => v.toFixed(4)).join(' ')], ['# calib_forward_method', c.fwdMethod], ['# calib_time', fmtDT(c.time)],
+  ['# raw_columns', 'fx..fz=accelerationIncludingGravity, ux..uz=acceleration (device frame m/s2), rot_*=rotationRate deg/s'], ['# demo_data', !!m.demo]];
+  const cols = ['time_s', 'datetime_local', 'Gx_G', 'Gy_G', 'Gz_G', 'G_horizontal_G', 'yaw_rate_rad_s', 'speed_kmh', 'lat', 'lon', 'gps_fix', 'gps_speed_kmh', 'gps_alt_m', 'gps_acc_m', 'gps_heading_deg', 'marker', 'fx', 'fy', 'fz', 'ux', 'uy', 'uz', 'rot_alpha', 'rot_beta', 'rot_gamma'];
+  const out = H.map(r => r.map(csvCell).join(',')); out.push(cols.join(','));
+  const S0 = run.samples; let gi = 0, mi = 0; const mk = (run.markers || []).slice().sort((a, b) => a.t - b.t);
+  for (let i = 0; i < d.n; i++) {
+    const t = d.t[i]; let fix = null; while (gi < run.gps.length && run.gps[gi].t <= t) fix = run.gps[gi++];
+    let mlab = ''; while (mi < mk.length && mk[mi].t <= t) mlab += (mlab ? '/' : '') + mk[mi++].label;
+    const p = C.gpsAt(run.gps, t), dt = new Date(m.start + t * 1000);
+    const row = [t.toFixed(4), `${fmtDT(dt.getTime())}.${String(dt.getMilliseconds()).padStart(3, '0')}`, d.ax[i].toFixed(4), d.ay[i].toFixed(4), d.az[i].toFixed(4), d.G[i].toFixed(4), d.yaw[i].toFixed(4), (d.v[i] * 3.6).toFixed(2),
+    p ? p.lat.toFixed(7) : '', p ? p.lon.toFixed(7) : '', fix ? 1 : 0, fix && fix.spd != null ? (fix.spd * 3.6).toFixed(2) : '', fix && fix.alt != null ? fix.alt.toFixed(1) : '', fix && fix.acc != null ? fix.acc.toFixed(1) : '', fix && fix.hdg != null ? fix.hdg.toFixed(1) : '', csvCell(mlab)];
+    for (let k = 1; k < NS; k++) { const v = S0[i * NS + k]; row.push(isNaN(v) ? '' : v.toFixed(4)); }
+    out.push(row.join(','));
+  }
+  const name = `Gtrack_${m.name.replace(/[^0-9A-Za-z_\- ]/g, '').replace(/\s+/g, '_')}.csv`;
+  shareOrDownload(new Blob(['﻿' + out.join('\r\n')], { type: 'text/csv' }), name);
+}
+async function shareOrDownload(blob, name) {
+  try { const f = new File([blob], name, { type: blob.type }); if (navigator.canShare && navigator.canShare({ files: [f] })) { await navigator.share({ files: [f], title: name }); return; } } catch (e) { if (e.name === 'AbortError') return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
+async function backupOut(runs) {
+  const all = []; for (const m of runs) { const r = await DB.getRun(m.id); all.push({ meta: m, samples: Array.from(r.samples), gps: r.gps, markers: r.markers }); }
+  shareOrDownload(new Blob([JSON.stringify({ app: 'G track', ver: VER, settings: S, runs: all })], { type: 'application/json' }), `Gtrack_backup_${fmtDT(Date.now()).replace(/[: ]/g, '-')}.json`);
+}
+async function backupIn(file) {
+  if (!file) return;
+  try { const j = JSON.parse(await file.text()); let n = 0; for (const r of j.runs || []) { await DB.putRun(r.meta); await DB.putChunk({ runId: r.meta.id, seq: 0, s: r.samples, g: r.gps || [], m: r.markers || [] }); n++; } toast(`${n} 件を読み込みました`); runsSheet(); } catch (e) { toast('読み込み失敗: ' + e.message, 4000); }
+}
+
+// ================= シート: 設定 =================
+const sel = (k, opts) => `<select data-k="${k}">${opts.map(([v, l]) => `<option value="${v}" ${String(S[k]) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+const num = (k, step, min, max) => `<input type="number" data-k="${k}" value="${S[k]}" step="${step}" min="${min}" max="${max}" inputmode="decimal">`;
+const chk = k => `<input type="checkbox" data-k="${k}" ${S[k] ? 'checked' : ''}>`;
+const txt = k => `<input type="text" data-k="${k}" value="${esc(S[k])}">`;
+const row = (l, ctl, note) => `<div class="row"><label>${l}${note ? `<span class="note">${note}</span>` : ''}</label>${ctl}</div>`;
+function bindSettings(B, after) {
+  B.querySelectorAll('[data-k]').forEach(el => el.onchange = () => {
+    const k = el.dataset.k; let v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseFloat(el.value) : el.value;
+    if (el.type === 'number' && !isFinite(v)) return; S[k] = v; saveS(); applySettings(k); if (after) after(k);
+  });
+}
+function applySettings(k) {
+  if (['mode', 'bfc', 'filter', 'fc', 'zeroPhase', 'flipX', 'flipY', 'flipYaw'].includes(k)) { newProc(); if (state.play) reprocessPlay(); }
+  if (k === 'maxG') dialCache = null;
+  if (k === 'tiles') setTiles(); if (k === 'follow') follow = S.follow; if (k === 'gateR') drawGates();
+  if (k === 'markersOn') updMarkBtn(); if (k === 'wakeLock') reqWake();
+  if (k === 'invert') toast('センサー符号は次回の0点合わせから反映されます');
+}
+function optSheet() {
+  const c = state.calib, ang = c ? C.calibAngles(c) : null;
+  const iv = S.intervals.map((v, i) => `<div class="row"><label>${v.type === 'acc' ? '加速' : '減速'} ${v.from}→${v.to} km/h</label><button class="btn g" data-del-iv="${i}">削除</button></div>`).join('');
+  const gt = S.gates.map((g, i) => `<div class="row"><label>${esc(g.name)}<span class="note">${g.lat.toFixed(6)}, ${g.lon.toFixed(6)}</span></label><button class="btn g" data-del-gt="${i}">削除</button></div>`).join('');
+  const gopt = S.gates.map((g, i) => `<option value="${i}">${esc(g.name)}</option>`).join('');
+  const sc = S.sections.map((s, i) => `<div class="row"><label>${esc(S.gates[s.a]?.name || '?')} → ${esc(S.gates[s.b]?.name || '?')} ${s.a === s.b ? '（ラップ）' : ''}</label><button class="btn g" data-del-sc="${i}">削除</button></div>`).join('');
+  openSheet('設定 (Opt.)', `
+  <div class="grp"><h3>表示</h3>
+    ${row('Gボールの最大G（外周）', num('maxG', 0.05, 0.1, 3), '目盛りは最大値の50/75/100%')}
+    ${row('玉の軌跡の長さ（残像の数）', num('trailLen', 1, 0, 40))}
+    ${row('ピーク外周（摩擦円の最大値）を表示', chk('showPeak'))}
+    ${row('上下G（Gz）を表示', chk('showGz'))}
+    ${row('波形のG最大（0=自動: ボール最大×1.5）', num('gGraphMax', 0.05, 0, 3))}
+    ${row('波形の速度最大 km/h', num('spdMax', 10, 20, 400))}
+    ${row('波形のヨーレート最大 rad/s', num('yawMax', 0.1, 0.1, 5))}
+  </div>
+  <div class="grp"><h3>補正・フィルタ</h3>
+    ${row('補正モード', sel('mode', [['raw', '生値（0点合わせのみ）'], ['A', '補正A：OS姿勢推定で重力除去'], ['B', '補正B：GPS車速×ヨーレートで相補補正']]), '生値は勾配・カント・ロールの影響を含みます（横G誤差 ≈ g·sinφ、φ=1°で0.017G）。Bは低周波だけGPS由来の値に寄せます。')}
+    ${row('補正Bのカットオフ Hz', num('bfc', 0.02, 0.02, 1), '小さいほど補正がゆっくり（GPSノイズに強い）')}
+    ${row('ローパスの種類', sel('filter', [['none', 'なし'], ['iir1', '1次（RC）'], ['bw2', '2次バターワース'], ['ma', '移動平均']]), '1次: 遅れ小・減衰ゆるい／2次BW: 標準／移動平均: 周期ノイズに強い')}
+    ${row('カットオフ周波数 Hz', num('fc', 0.5, 0.2, 25), 'よく使う目安: 1〜2Hz（姿勢変化）、5Hz（運転操作）、10Hz（振動も見る）')}
+    ${row('再生・解析はゼロ位相（遅れ0）', chk('zeroPhase'), '記録後は前後両方向にフィルタを掛けて位相遅れを消します（リアルタイム表示は通常の片方向）')}
+  </div>
+  <div class="grp"><h3>キャリブレーション（0点合わせ）</h3>
+    <div class="muted" style="padding:8px 0">${c ? `設定済み ${fmtDT(c.time)} ／ 端末の傾き ${f2(ang.tiltDeg, 1)}° ／ 静止ばらつき ${f2(ang.std, 3)}G ／ 前方向: ${c.fwdMethod === 'accel' ? '加速で確定' : c.fwdMethod === 'keep' ? '加速キャリブを維持' : '端末の向きから推定'}` : '未設定'}</div>
+    <div class="btns"><button class="btn" id="calZ">0点合わせ（静止）</button><button class="btn" id="calF">0点＋前方向（加速）</button></div>
+    ${row('センサー符号', sel('invert', [['auto', `自動（${IOS ? 'iPhone: 反転' : '仕様どおり'}）`], ['on', '反転する'], ['off', '反転しない']]), 'ブラウザによって加速度の符号の流儀が違うための設定')}
+    ${row('Gx（前後）を反転', chk('flipX'))}${row('Gy（左右）を反転', chk('flipY'))}${row('ヨーレートを反転', chk('flipYaw'))}
+    <div class="muted" style="padding:6px 0 10px">確認方法: 軽くブレーキ → 玉が上へ。右カーブ → 玉が右へ。逆なら上の反転を切り替えるか、記録を「解析 > 整合チェック」に掛けると推奨設定を自動判定します。</div>
+  </div>
+  <div class="grp"><h3>記録</h3>
+    ${row('自動記録: 開始G', num('trigThr', 0.05, 0.05, 2), '波形の赤い破線がこの値')}
+    ${row('自動記録: 停止G', num('trigStop', 0.02, 0.01, 1))}
+    ${row('停止Gを下回ってから停止までの秒数', num('trigHold', 1, 1, 60))}
+    ${row('開始前のさかのぼり秒数（プリトリガー）', num('trigPre', 1, 0, 30))}
+    ${row('最大記録時間（分）', num('trigMaxMin', 5, 1, 240))}
+    ${row('計測中は画面を消さない', chk('wakeLock'), '画面が消えると記録は一時停止します（そこまでは自動保存）')}
+    ${row('記録地点の地名を自動取得', chk('geocode'), 'OpenStreetMap Nominatimに開始地点の座標を1回送信')}
+  </div>
+  <div class="grp"><h3>区間計測（速度）</h3>${iv}
+    <div class="btns"><select id="ivT" style="max-width:none"><option value="acc">加速</option><option value="dec">減速</option></select><input type="number" id="ivA" value="0" style="width:70px"> → <input type="number" id="ivB" value="100" style="width:70px"> km/h <button class="btn g" id="ivAdd">追加</button></div>
+    <div class="muted">0km/h起点は「停止(1km/h未満)から動き出した瞬間」、0km/h終点は「1km/h未満になった瞬間」。車速はGPS(約1Hz)を加速度で補間した推定値のため、時間には±0.3秒程度の誤差があり得ます。</div>
+  </div>
+  <div class="grp"><h3>GPSゲート（ラップ・区間タイム）</h3>${gt || '<p class="muted">ゲートがありません。地図の「Mode」から現在地や地図中心を登録できます。</p>'}
+    ${row('ゲートの許容半径 m（GPS誤差の許容）', num('gateR', 1, 3, 100), '軌跡がゲート点からこの距離以内を通れば通過とみなし、最接近時刻を通過時刻にします')}
+    ${S.gates.length ? `<div class="btns"><select id="scA">${gopt}</select> → <select id="scB">${gopt}</select><button class="btn g" id="scAdd">区間を追加</button></div><div class="muted">同じゲート同士を選ぶとラップタイムになります。</div>` : ''}${sc}
+  </div>
+  <div class="grp"><h3>マーカー</h3>${row('マーカーボタンを表示', chk('markersOn'))}${row('ラベル（カンマ区切り）', txt('markerLabels'))}</div>
+  <div class="grp"><h3>記録に付ける情報（既定値）</h3>${row('車両', txt('vehicle'))}${row('条件', txt('condition'))}</div>
+  <div class="grp"><h3>地図</h3>${row('地図の種類', sel('tiles', Object.entries(TILES).map(([k, v]) => [k, v[3]])))}${row('自車に追従', chk('follow'))}</div>
+  <div class="grp"><h3>このアプリについて</h3><div class="muted" style="padding:8px 0">G track ${VER}<br>座標系: ISO 8855（x前方・y左・z上）。Gx&gt;0 加速 / Gx&lt;0 制動、Gy&gt;0 左向き（左旋回）、ヨー&gt;0 左回り。Gボールは体が受ける慣性力の向き（制動で上、左旋回で右）に動きます。<br>サンプリング周波数（推定）: ${state.proc ? f2(state.proc.fs, 1) + ' Hz' : '-'}</div>
+    <div class="btns"><button class="btn g" id="rstS">設定を初期値に戻す</button></div></div>`, B => {
+    bindSettings(B);
+    $('calZ').onclick = () => { closeSheet(); calibFlow(false); }; $('calF').onclick = () => { closeSheet(); calibFlow(true); };
+    $('ivAdd').onclick = () => { const a = +$('ivA').value, b = +$('ivB').value, t = $('ivT').value; if (t === 'acc' ? a >= b : a <= b) return toast(t === 'acc' ? '加速は 開始 < 終了 にしてください' : '減速は 開始 > 終了 にしてください'); S.intervals.push({ type: t, from: a, to: b }); saveS(); optSheet(); };
+    if ($('scAdd')) $('scAdd').onclick = () => { S.sections.push({ a: +$('scA').value, b: +$('scB').value }); saveS(); optSheet(); };
+    $('rstS').onclick = async () => { if (await dlg('設定を初期値に戻しますか？（記録データは消えません）', [{ t: '戻す', v: 1, c: 'r' }, { t: 'キャンセル', v: 0, c: 'g' }])) { const keep = { gates: S.gates, sections: S.sections }; S = Object.assign(JSON.parse(JSON.stringify(DEF)), keep); saveS(); newProc(); dialCache = null; optSheet(); } };
+    B.addEventListener('click', e => {
+      const t = e.target; if (t.dataset.delIv != null) { S.intervals.splice(+t.dataset.delIv, 1); saveS(); optSheet(); }
+      if (t.dataset.delGt != null) { const i = +t.dataset.delGt; S.gates.splice(i, 1); S.sections = S.sections.filter(s => s.a !== i && s.b !== i).map(s => ({ a: s.a > i ? s.a - 1 : s.a, b: s.b > i ? s.b - 1 : s.b })); saveS(); drawGates(); optSheet(); }
+      if (t.dataset.delSc != null) { S.sections.splice(+t.dataset.delSc, 1); saveS(); optSheet(); }
+    });
+  });
+}
+function modeSheet() {
+  const mini = k => k.split('').map(c => `<i class="${c}" style="flex:${DEFSZ[c]}">${c === 'm' ? '地図' : c === 'b' ? 'G' : '波形'}</i>`).join('');
+  openSheet('表示モード (Mode)', `<div class="grp"><div class="lay">${LAYOUTS.map(([k, l]) => `<button data-l="${k}" class="${S.layout === k ? 'sel' : ''}">${mini(k)}<span>${l}</span></button>`).join('')}</div>
+  <div class="muted" style="padding-bottom:10px">各表示の境目にある灰色のつまみを上下にドラッグすると大きさを変えられます（モードごとに記憶）。</div><div class="btns"><button class="btn g" id="szR">このモードの大きさを初期値に戻す</button></div></div>`, B => {
+    B.querySelectorAll('[data-l]').forEach(b => b.onclick = () => { S.layout = b.dataset.l; saveS(); closeSheet(); });
+    $('szR').onclick = () => { delete S.sizes[S.layout]; saveS(); closeSheet(); };
+  });
+}
+function graphSheet() {
+  const c = k => `<input type="checkbox" data-ch="${k}" ${S.gch[k] ? 'checked' : ''}>`;
+  openSheet('波形の設定 (GRAPH)', `<div class="grp"><h3>表示するチャンネル</h3>${Object.entries(CH).map(([k, v]) => row(`<span style="display:inline-block;width:14px;height:14px;border-radius:3px;background:${v[0]};vertical-align:-2px;margin-right:6px"></span>${v[1]}`, c(k))).join('')}</div>
+  <div class="grp"><h3>時間軸</h3>${row('表示幅', sel('span', [[10, '10秒'], [30, '30秒'], [60, '60秒'], [120, '120秒'], [0, '全体（再生時）']]), '波形をダブルタップでも切り替え')}${row('再生速度', sel('playRate', [[0.25, '×0.25'], [0.5, '×0.5'], [1, '×1'], [2, '×2'], [4, '×4']]))}</div>
+  <div class="muted">G（青塗り）は 0〜最大、Gx/Gy/Gz/ヨーは中央が0。赤い破線は自動記録の開始G。再生中は左右ドラッグで時刻を移動できます。</div>`, B => {
+    B.querySelectorAll('[data-ch]').forEach(el => el.onchange = () => { S.gch[el.dataset.ch] = el.checked; saveS(); });
+    bindSettings(B, k => { if (k === 'span' || k === 'playRate') { S[k] = +S[k]; saveS(); } });
+  });
+}
+function mapSheet() {
+  openSheet('地図 (Mode)', `<div class="grp">${row('地図の種類', sel('tiles', Object.entries(TILES).map(([k, v]) => [k, v[3]])))}${row('自車に追従', chk('follow'))}</div>
+  <div class="grp"><h3>GPSゲートを登録</h3><div class="btns"><button class="btn" id="gtCur">現在地をゲートに</button><button class="btn g" id="gtCtr">地図の中心をゲートに</button></div><div class="muted">登録したゲートは Opt. の「GPSゲート」で区間（ラップ）に設定します。地図の中心は、地図をドラッグして合わせてください。</div></div>
+  <div class="grp"><div class="btns"><button class="btn g" id="fitT">軌跡全体を表示</button></div></div>`, B => {
+    bindSettings(B);
+    const add = async (lat, lon) => { const name = await dlg('ゲート名', [{ t: '登録', v: 1, read: () => $('gtName').value || `G${S.gates.length + 1}` }, { t: 'キャンセル', v: 0, c: 'g' }], `<input type="text" id="gtName" value="G${S.gates.length + 1}" style="width:100%;max-width:none;margin-top:8px">`); if (!name) return; S.gates.push({ name, lat, lon }); saveS(); drawGates(); toast('ゲートを登録しました'); };
+    $('gtCur').onclick = () => { const g = state.phase === 'play' ? C.gpsAt(state.play.run.gps, state.play.t) : state.gpsLast; if (!g) return toast('位置がまだ取得できていません'); add(g.lat, g.lon); };
+    $('gtCtr').onclick = () => { if (!map) return; const c = map.getCenter(); add(c.lat, c.lng); };
+    $('fitT').onclick = () => { if (map && track.getLatLngs().length > 1) { closeSheet(); follow = false; setTimeout(() => map.fitBounds(track.getBounds(), { padding: [20, 20] }), 100); } };
+  });
+}
+
+// ================= シート: 解析 =================
+function anaSheet() {
+  const p = state.play; if (!p) return toast('記録を再生中に開いてください');
+  const d = p.d, run = p.run, m = run.meta, P = p.peak;
+  const ivHtml = S.intervals.map(def => { const r = C.speedIntervals(d, def); return `<h3>${def.type === 'acc' ? '加速' : '減速'} ${def.from}→${def.to} km/h</h3>${r.length ? `<table class="t"><tr><th>#</th><th>開始</th><th>時間</th><th>距離</th><th>平均Gx</th><th></th></tr>${r.map((x, i) => `<tr><td>${i + 1}</td><td>${fmtEl(x.t0 - d.t[0])}</td><td><b>${f2(x.dt)} s</b></td><td>${f2(x.dist, 1)} m</td><td>${f2(x.meanGx)}</td><td><button class="btn g" style="padding:4px 8px;min-height:0" data-go="${x.t0}">表示</button></td></tr>`).join('')}</table>` : '<p class="muted">該当区間なし</p>'}`; }).join('');
+  const scHtml = S.sections.map(s => { const A = S.gates[s.a], B = S.gates[s.b]; if (!A || !B) return ''; const r = C.sectionTimes(d, run.gps, A, B, S.gateR); return `<h3>${esc(A.name)} → ${esc(B.name)} ${s.a === s.b ? '（ラップ）' : ''}　通過 ${r.pa}回</h3>${r.res.length ? `<table class="t"><tr><th>#</th><th>開始</th><th>タイム</th><th>距離</th><th>ゲートからのずれ</th></tr>${r.res.map((x, i) => `<tr><td>${i + 1}</td><td>${fmtEl(x.t0 - d.t[0])}</td><td><b>${f2(x.dt)} s</b></td><td>${f2(x.dist, 0)} m</td><td>${f2(x.miss, 1)} m</td></tr>`).join('')}</table>` : '<p class="muted">該当区間なし（許容半径を広げると拾える場合があります）</p>'}`; }).join('');
+  const cc = C.consistency(d, run.gps);
+  const cr = (c, l) => `<tr><td>${l}</td><td>${isNaN(c.r) ? '-' : f2(c.r, 3)}</td><td>${isNaN(c.slope) ? '-' : f2(c.slope, 3)}</td><td>${isNaN(c.icpt) ? '-' : f2(c.icpt, 3)}</td><td>${isNaN(c.rms) ? '-' : f2(c.rms, 3)}</td><td>${c.n}</td></tr>`;
+  const need = cc.need, bad = need.x < 0 || need.y < 0 || need.yaw < 0;
+  const cmpHtml = p.cmp.map((cm, j) => `<div class="row"><label><span style="color:${cm.color === '#ffffff' ? '#333' : cm.color}">■</span> 比較${j + 1}: ${esc(cm.name)}<span class="note">時間オフセット ${f2(cm.off)} s（比較側の時刻 = 基準 + オフセット）</span></label></div><div class="btns">${[-1, -0.1, 0.1, 1].map(v => `<button class="btn g" data-off="${j}:${v}">${v > 0 ? '+' : ''}${v}</button>`).join('')}<select data-align="${j}" style="max-width:none"><option value="">自動で揃える…</option><option value="start">記録開始</option><option value="trig">最初に開始Gを超えた時刻</option><option value="iv">最初の速度区間の開始</option><option value="gate">最初のゲート通過</option></select></div>`).join('');
+  openSheet('解析', `
+  <div class="grp"><h3>概要</h3><div class="muted" style="padding:6px 0">${esc(m.name)} ／ ${fmtDT(m.start)} ／ ${f2(d.t[d.n - 1] - d.t[0], 1)} 秒 ／ ${f2(d.fs, 1)} Hz ／ GPS ${run.gps.length} 点 ／ 補正 ${S.mode}${S.mode === 'B' ? `（推定バイアス Gx ${f2(d.bias.bx, 3)} / Gy ${f2(d.bias.by, 3)} G）` : ''}</div>
+    <table class="t"><tr><th>最大値</th><th>G</th></tr><tr><td>制動</td><td>${f2(P.brake)}</td></tr><tr><td>加速</td><td>${f2(P.acc)}</td></tr><tr><td>左（左旋回）</td><td>${f2(P.left)}</td></tr><tr><td>右（右旋回）</td><td>${f2(P.right)}</td></tr><tr><td>上下（＋/−）</td><td>${f2(P.up)} / ${f2(P.down)}</td></tr><tr><td>最高速</td><td>${f2(d.v.reduce((a, b) => Math.max(a, b), 0) * 3.6, 1)} km/h</td></tr></table></div>
+  ${p.cmp.length ? `<div class="grp"><h3>重ね比較の位置合わせ</h3>${cmpHtml}</div>` : ''}
+  <div class="grp"><h3>区間計測（速度）</h3>${ivHtml || '<p class="muted">Opt. で区間を追加してください</p>'}</div>
+  <div class="grp"><h3>GPSゲート区間</h3>${scHtml || '<p class="muted">Opt. でゲートと区間を設定してください</p>'}</div>
+  <div class="grp"><h3>FFT（周波数解析）</h3>
+    ${row('チャンネル', `<select id="fCh"><option value="az">Gz（上下）</option><option value="ax">Gx（前後）</option><option value="ay">Gy（左右）</option><option value="yaw">ヨーレート</option><option value="G">G（合成）</option></select>`)}
+    ${row('範囲', `<select id="fRg"><option value="view">波形の表示範囲</option><option value="all">記録全体</option></select>`)}
+    ${row('窓関数', `<select id="fWin"><option value="hann">ハニング（周波数を見る）</option><option value="flattop">フラットトップ（振幅を正確に）</option><option value="rect">矩形</option></select>`)}
+    ${row('ローパス前のデータで計算', `<input type="checkbox" id="fRaw" checked>`, 'ONにすると設定中のローパスで落とした成分も見えます')}
+    ${row('縦軸を対数', `<input type="checkbox" id="fLog">`)}
+    <div class="btns"><button class="btn" id="fGo">計算</button></div><div class="fig"><canvas id="cF"></canvas></div><div class="muted" id="fRes"></div></div>
+  <div class="grp"><h3>整合チェック（センサーとGPSの突き合わせ）</h3>
+    <div class="muted" style="padding:6px 0">GPS 1点ごと（約1秒）の平均値で比較。ヨー: 進行方位の変化率 −dψ/dt、Gx: dV/dt、Gy: V·γ（定常旋回で a_y ≈ V·γ。横すべり角の変化 β̇ を無視）。r=相関係数、傾き≈1・切片≈0 が理想。ヨーの行はGPS位置のノイズで相関が低めに出るため、主に符号の判定に使います。</div>
+    <table class="t"><tr><th>比較</th><th>r</th><th>傾き</th><th>切片G</th><th>RMS</th><th>点数</th></tr>${cr(cc.cYaw, 'ヨー vs −dψ/dt')}${cr(cc.cX, 'Gx vs dV/dt')}${cr(cc.cY, 'Gy vs V·γ')}</table>
+    <div class="muted" style="padding:6px 0">${cc.rows.length < 5 ? '判定には 18km/h 以上で走行した GPS 付きの記録が必要です。' : bad ? `符号が逆の可能性があります: ${[need.x < 0 ? 'Gx' : '', need.y < 0 ? 'Gy' : '', need.yaw < 0 ? 'ヨー' : ''].filter(Boolean).join('・')}` : '符号は整合しています。'}</div>
+    ${bad ? '<div class="btns"><button class="btn r" id="applyN">推奨の反転設定を適用</button></div>' : ''}
+    <div class="fig"><canvas id="cS"></canvas></div><div class="muted">散布図: 横軸 V·γ [G]、縦軸 Gy [G]。対角線上に乗るほど正確です。切片は路面カントや取付けの残差、傾きのずれは車速・ヨーの誤差を示します。</div></div>`, B => {
+    B.addEventListener('click', e => {
+      const t = e.target.closest('[data-go],[data-off]'); if (!t) return;
+      if (t.dataset.go) { p.t = +t.dataset.go; closeSheet(); updMapPlay(true); }
+      if (t.dataset.off) { const [j, v] = t.dataset.off.split(':'); p.cmp[+j].off = Math.round((p.cmp[+j].off + +v) * 100) / 100; anaSheet(); }
+    });
+    B.querySelectorAll('[data-align]').forEach(s => s.onchange = () => { const j = +s.dataset.align, cm = p.cmp[j]; const ev = (dd, rr) => { const v = s.value; if (v === 'start') return dd.t[0]; if (v === 'trig') { for (let i = 0; i < dd.n; i++) if (dd.G[i] >= S.trigThr) return dd.t[i]; return null; } if (v === 'iv') { const r = S.intervals[0] && C.speedIntervals(dd, S.intervals[0]); return r && r.length ? r[0].t0 : null; } if (v === 'gate') { const g = S.gates[0]; const r = g && C.gatePasses(rr.gps, g, S.gateR); return r && r.length ? r[0].t : null; } }; const a = ev(p.d, p.run), b = ev(cm.d, cm.run); if (a == null || b == null) return toast('どちらかの記録で該当イベントが見つかりません'); cm.off = Math.round((b - a) * 100) / 100; p.t = a; anaSheet(); });
+    if ($('applyN')) $('applyN').onclick = () => { if (need.x < 0) S.flipX = !S.flipX; if (need.y < 0) S.flipY = !S.flipY; if (need.yaw < 0) S.flipYaw = !S.flipYaw; saveS(); newProc(); reprocessPlay(); toast('反転設定を更新しました（Opt.で確認できます）'); anaSheet(); };
+    $('fGo').onclick = () => fftRun(); setTimeout(() => { scatter(cc); fftRun(); }, 30);
+  });
+  function fftRun() {
+    const k = $('fCh').value; let dd = d;
+    if ($('fRaw').checked) dd = C.processRun(run, Object.assign(procSet(), { filter: 'none' }));
+    let i0 = 0, i1 = dd.n - 1;
+    if ($('fRg').value === 'view') { const span = S.span > 0 ? S.span : 1e9; i0 = Math.max(0, C.bisect(dd.t, p.t - span / 2)); i1 = Math.min(dd.n - 1, C.bisect(dd.t, p.t + span / 2)); }
+    const sp = C.spectrum(dd.t, dd[k], i0, i1, dd.fs, $('fWin').value);
+    if (!sp) { $('fRes').textContent = 'データが短すぎます'; return; }
+    const pk = C.peaks(sp, 5, 0.3), unit = k === 'yaw' ? 'rad/s' : 'G';
+    $('fRes').innerHTML = `サンプリング ${f2(sp.fs, 1)} Hz ／ 分解能 ${f2(sp.df, 3)} Hz ／ 区間 ${f2(sp.dur, 1)} s ／ 上限（ナイキスト）${f2(sp.fs / 2, 1)} Hz${sp.direct ? '' : ' ／ 間隔のばらつきが大きいため補間（高周波ほど振幅が小さく出ます）'}<br>ピーク: ${pk.map(x => `<b>${f2(x.f, 2)} Hz</b> (${x.a.toPrecision(2)} ${unit})`).join('、 ')}`;
+    const c = $('cF'); fit(c); const W = c.clientWidth, H = c.clientHeight, x = c.getContext('2d'); x.setTransform(DPR, 0, 0, DPR, 0, 0); x.fillStyle = '#0b0f14'; x.fillRect(0, 0, W, H);
+    const fmax = sp.fs / 2, lg = $('fLog').checked; let amax = 0, amin = 1e9; for (let i = 1; i < sp.a.length; i++) { amax = Math.max(amax, sp.a[i]); if (sp.a[i] > 0) amin = Math.min(amin, sp.a[i]); } amin = Math.max(amin, amax * 1e-4);
+    const yv = a => lg ? H - 18 - (Math.log10(Math.max(a, amin)) - Math.log10(amin)) / (Math.log10(amax) - Math.log10(amin)) * (H - 30) : H - 18 - a / amax * (H - 30);
+    x.strokeStyle = '#1e5a1e'; x.fillStyle = '#9bb'; x.font = '11px -apple-system,sans-serif'; x.lineWidth = 1;
+    const stepF = fmax > 20 ? 5 : fmax > 8 ? 2 : 1; for (let f = 0; f <= fmax; f += stepF) { const px = 30 + f / fmax * (W - 36); x.beginPath(); x.moveTo(px, 4); x.lineTo(px, H - 18); x.stroke(); x.fillText(f + 'Hz', px - 8, H - 4); }
+    x.strokeStyle = '#4af'; x.lineWidth = 1.5; x.beginPath(); for (let i = 1; i < sp.a.length; i++) { const px = 30 + sp.f[i] / fmax * (W - 36); i === 1 ? x.moveTo(px, yv(sp.a[i])) : x.lineTo(px, yv(sp.a[i])); } x.stroke();
+    x.fillStyle = '#ffe27a'; pk.slice(0, 3).forEach(q => { const px = 30 + q.f / fmax * (W - 36); x.beginPath(); x.arc(px, yv(q.a), 3, 0, 7); x.fill(); x.fillText(f2(q.f, 1), px + 4, yv(q.a) - 4); });
+    x.fillStyle = '#9bb'; x.fillText(amax.toPrecision(2) + ' ' + unit, 2, 12);
+  }
+  function scatter(cc) {
+    const c = $('cS'); fit(c); const W = c.clientWidth, H = c.clientHeight, x = c.getContext('2d'); x.setTransform(DPR, 0, 0, DPR, 0, 0); x.fillStyle = '#0b0f14'; x.fillRect(0, 0, W, H);
+    let mx = 0.1; cc.rows.forEach(r => { mx = Math.max(mx, Math.abs(r.vw), Math.abs(r.ay)); }); mx *= 1.1;
+    const X = v => W / 2 + v / mx * (W / 2 - 10), Y = v => H / 2 - v / mx * (H / 2 - 10);
+    x.strokeStyle = '#334'; x.beginPath(); x.moveTo(0, H / 2); x.lineTo(W, H / 2); x.moveTo(W / 2, 0); x.lineTo(W / 2, H); x.stroke();
+    x.strokeStyle = '#7a7'; x.setLineDash([5, 4]); x.beginPath(); x.moveTo(X(-mx), Y(-mx)); x.lineTo(X(mx), Y(mx)); x.stroke(); x.setLineDash([]);
+    x.fillStyle = 'rgba(80,170,255,.75)'; cc.rows.forEach(r => { x.beginPath(); x.arc(X(r.vw), Y(r.ay), 2.5, 0, 7); x.fill(); });
+    x.fillStyle = '#9bb'; x.font = '11px -apple-system,sans-serif'; x.fillText('±' + f2(mx) + ' G', 4, 12);
+  }
+}
+
+// ================= マーカー =================
+function updMarkBtn() { $('markBtn').classList.toggle('hidden', !(S.markersOn && state.phase === 'live')); }
+$('markBtn').onclick = () => {
+  const old = document.getElementById('markPop'); if (old) return old.remove();
+  const pop = document.createElement('div'); pop.id = 'markPop';
+  pop.innerHTML = S.markerLabels.split(',').map(s => s.trim()).filter(Boolean).map(l => `<button>${esc(l)}</button>`).join('');
+  pop.onclick = e => { if (e.target.tagName === 'BUTTON') { addMarker(e.target.textContent); pop.remove(); } };
+  document.body.appendChild(pop);
+};
+
+// ================= 起動 =================
+async function goLive(demo) {
+  const ok = await startSensors(demo); if (!ok) return;
+  state.phase = 'live'; $('start').classList.add('hidden'); bar(); layout(); updMarkBtn();
+  if (demo) { state.calib = null; await calibFlow(true, true); state.auto = true; bar(); toast('デモ: AUTO記録を有効にしました（0.3G超で自動記録）', 3500); }
+  else if (!state.calib) calibFlow(false);
+  else { newProc(); toast('前回の0点を使用中（ずれていれば「0点」で再設定）', 3500); }
+}
+$('goLive').onclick = () => goLive(false);
+$('goDemo').onclick = () => goLive(true);
+$('goRuns').onclick = () => runsSheet();
+window.addEventListener('resize', () => { dialCache = null; if (map) map.invalidateSize(); });
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
+recoverRuns(); bar(); requestAnimationFrame(loop);
+window.__gt = { state, S: () => S, C, DB };
+}
