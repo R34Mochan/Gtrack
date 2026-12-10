@@ -1,5 +1,5 @@
 // G track — オフライン用キャッシュ（アプリ本体は「ネット優先・失敗時キャッシュ」で更新を取り込む）
-const CACHE = 'gtrack-v1';
+const CACHE = 'gtrack-v2';
 const SHELL = ['./', './index.html', './app.js', './core.js', './sim.js', './manifest.webmanifest', './icon-192.png', './icon-512.png',
   './leaflet.js', './leaflet.css'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).catch(() => {})); self.skipWaiting(); });
