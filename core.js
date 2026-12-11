@@ -370,6 +370,35 @@
     return { rows, cYaw, cX, cY, need: { yaw: ny, x: sg(cX), y: ny ? nyS * ny : nyS } };
   }
 
-  root.Core = { G0, NS, D2R, dot, cross, norm, unit, mulRv, calibFromRest, calibForward, calibAngles, makeFilter, filtfilt, Processor, processRun, detectUSign, bisect, gpsAt, dist, bearing, toXY, fft, spectrum, peaks, speedIntervals, gatePasses, sectionTimes, consistency, integ };
+  // ---------- 軌跡の平滑化 ----------
+  // GPS(約1Hz)の点列を、時間で媒介変数化した3次エルミート補間（接線=前後点の差分速度）で hz[Hz] の滑らかな曲線にする
+  function smoothPath(gps, hz) {
+    hz = hz || 5; const n = gps.length, out = { t: [], lat: [], lon: [], hdg: [], dist: [] };
+    if (n < 2) return out;
+    const o = gps[0], kx = RE * Math.cos(o.lat * D2R) * D2R, ky = RE * D2R;
+    const P = gps.map(g => [(g.lon - o.lon) * kx, (g.lat - o.lat) * ky]);
+    const tan = i => { const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), dt = gps[b].t - gps[a].t; return dt > 0 && dt < 6 ? [(P[b][0] - P[a][0]) / dt, (P[b][1] - P[a][1]) / dt] : [0, 0]; };
+    let px = null, py = null, dsum = 0;
+    const push = (t, x, y, hx, hy) => { if (px != null) dsum += Math.hypot(x - px, y - py); px = x; py = y; out.t.push(t); out.lat.push(o.lat + y / ky); out.lon.push(o.lon + x / kx); out.hdg.push(Math.hypot(hx, hy) > 0.05 ? (Math.atan2(hx, hy) / D2R + 360) % 360 : (out.hdg.length ? out.hdg[out.hdg.length - 1] : 0)); out.dist.push(dsum); };
+    for (let i = 0; i < n - 1; i++) {
+      const a = gps[i], b = gps[i + 1], dt = b.t - a.t; if (!(dt > 0)) continue;
+      const A = P[i], B = P[i + 1];
+      const lin = dt > 5; const m0 = lin ? [0, 0] : tan(i), m1 = lin ? [0, 0] : tan(i + 1);
+      const steps = Math.max(1, Math.round(dt * hz));
+      for (let k = 0; k < steps; k++) {
+        const s = k / steps, s2 = s * s, s3 = s2 * s;
+        const h00 = 2 * s3 - 3 * s2 + 1, h10 = s3 - 2 * s2 + s, h01 = -2 * s3 + 3 * s2, h11 = s3 - s2;
+        const x = lin ? A[0] + (B[0] - A[0]) * s : h00 * A[0] + h10 * dt * m0[0] + h01 * B[0] + h11 * dt * m1[0];
+        const y = lin ? A[1] + (B[1] - A[1]) * s : h00 * A[1] + h10 * dt * m0[1] + h01 * B[1] + h11 * dt * m1[1];
+        const d00 = 6 * s2 - 6 * s, d10 = 3 * s2 - 4 * s + 1, d01 = -6 * s2 + 6 * s, d11 = 3 * s2 - 2 * s;
+        const hx = lin ? B[0] - A[0] : d00 * A[0] + d10 * dt * m0[0] + d01 * B[0] + d11 * dt * m1[0];
+        const hy = lin ? B[1] - A[1] : d00 * A[1] + d10 * dt * m0[1] + d01 * B[1] + d11 * dt * m1[1];
+        push(a.t + s * dt, x, y, hx, hy);
+      }
+    }
+    const L = P[n - 1]; push(gps[n - 1].t, L[0], L[1], 0, 0);
+    return out;
+  }
+  root.Core = { G0, NS, D2R, dot, cross, norm, unit, mulRv, calibFromRest, calibForward, calibAngles, makeFilter, filtfilt, Processor, processRun, detectUSign, bisect, gpsAt, dist, bearing, toXY, fft, spectrum, peaks, speedIntervals, gatePasses, sectionTimes, consistency, integ, smoothPath };
   if (typeof module !== 'undefined') module.exports = root.Core;
 })(typeof window !== 'undefined' ? window : globalThis);
