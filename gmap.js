@@ -72,6 +72,13 @@
       root.addEventListener('car3d-ready', () => { if (ready) root.Car3D.attach(map); });
       map.on('click', e => opts.onClick && opts.onClick(e.lngLat, e.point));
       map.on('dragstart', () => opts.onDrag && opts.onDrag());
+      // 追従中は毎フレーム中心を合わせるため、地図側のドラッグより先に指の動きを検出して追従を外す
+      { const el = map.getContainer(); let sx = null, sy = null;
+        el.addEventListener('pointerdown', e => { sx = e.clientX; sy = e.clientY; }, true);
+        el.addEventListener('pointermove', e => { if (sx != null && Math.hypot(e.clientX - sx, e.clientY - sy) > 6) { sx = null; opts.onDrag && opts.onDrag(); } }, true);
+        el.addEventListener('pointerup', () => { sx = null; }, true);
+        el.addEventListener('touchstart', e => { if (e.touches.length > 1) opts.onDrag && opts.onDrag(); }, { capture: true, passive: true });
+        el.addEventListener('wheel', () => opts.onDrag && opts.onDrag(), { capture: true, passive: true }); }
       map.on('error', e => { if (opts.onError) opts.onError(e); });
       carEl = document.createElement('div'); carEl.className = 'carI'; setCarLook(o.carColor, o.carImg);
       carMk = new maplibregl.Marker({ element: carEl, rotationAlignment: 'map', pitchAlignment: 'map' }).setLngLat([139.76, 35.68]).addTo(map);
@@ -88,8 +95,11 @@
     getPitch: () => map ? map.getPitch() : 0,
     setBubble(txt) { if (!bubEl) return; if (txt == null) bubEl.classList.add('hidden'); else { bubEl.textContent = txt; bubEl.classList.remove('hidden'); } },
     pan(lat, lon) { if (map) map.jumpTo({ center: [lon, lat] }); },
+    // 追従表示: 中心・方位（進行方向アップ時は車を画面の下寄りに置く）
+    view(lat, lon, bearing, padTop) { if (!map) return; const h = map.getContainer().clientHeight; map.jumpTo({ center: [lon, lat], bearing: bearing || 0, padding: { top: Math.round(h * (padTop || 0)), bottom: 0, left: 0, right: 0 } }); },
+    zoom(z) { if (map) map.jumpTo({ zoom: z }); },
     inView(lat, lon, pad) { if (!map) return true; const p = map.project([lon, lat]), c = map.getContainer(), m = Math.min(c.clientWidth, c.clientHeight) * (pad || 0.12); return p.x > m && p.y > m && p.x < c.clientWidth - m && p.y < c.clientHeight - m; },
-    fit(coords) { if (!map || coords.length < 2) return; let a = [180, 90], b = [-180, -90]; for (const [x, y] of coords) { a = [Math.min(a[0], x), Math.min(a[1], y)]; b = [Math.max(b[0], x), Math.max(b[1], y)]; } map.fitBounds([a, b], { padding: 40, duration: 0, maxZoom: 17 }); },
+    fit(coords) { if (!map || coords.length < 2) return; let a = [180, 90], b = [-180, -90]; for (const [x, y] of coords) { a = [Math.min(a[0], x), Math.min(a[1], y)]; b = [Math.max(b[0], x), Math.max(b[1], y)]; } map.fitBounds([a, b], { padding: 40, duration: 0, maxZoom: 17, bearing: 0 }); },
     center() { if (!map) return null; const c = map.getCenter(); return { lat: c.lat, lon: c.lng }; },
     project(lat, lon) { return map ? map.project([lon, lat]) : { x: 0, y: 0 }; },
     // 再生用の軌跡: segs=[{coords:[[lon,lat],...], c:'#rrggbb', t0}], pts=[{lon,lat,c}], kms=[{lon,lat,label}]

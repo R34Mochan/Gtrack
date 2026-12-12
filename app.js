@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.3.0';
+const VER = '1.4.0';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -24,6 +24,7 @@ const DEF = {
   gates: [], sections: [], gateR: 15,
   markersOn: false, markerLabels: '段差,異音,振動,その他',
   tiles: 'apple', follow: true, trackColor: 'G', trkGMax: 0.5, trkProg: true, recMode: 'manual', sv: 3, playSpan: 0,
+  mapHeadUp: true, layoutPlay: 'mg', hdgTau: 0.8,
   carColor: '#0a3d9e', rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
   col: { G: '#f0a868', gx: '#86c98a', gy: '#7fb2e5', gz: '#86d0c8', yaw: '#c9a3e0', spd: '#e9d77a' },
   vehicle: '', condition: '',
@@ -97,11 +98,12 @@ try { const c = JSON.parse(localStorage.getItem('gtrack.calib') || 'null'); if (
 const LAYOUTS = [['mbg', '地図+G+波形'], ['bg', 'G+波形'], ['mb', '地図+G'], ['mg', '地図+波形'], ['b', 'Gのみ'], ['g', '波形のみ'], ['m', '地図のみ'], ['gb', '波形+G']];
 const PANE = { m: $('pMap'), b: $('pBall'), g: $('pGraph') };
 const DEFSZ = { m: 1.4, b: 2, g: 1.15 };
+const LAY = () => state.phase === 'play' ? S.layoutPlay : S.layout; // 計測中と再生中で別々の表示モード
 function layout() {
-  const P = $('panes'), keys = S.layout.split('');
+  const P = $('panes'), keys = LAY().split('');
   P.querySelectorAll('.split').forEach(e => e.remove());
   for (const k in PANE) PANE[k].classList.toggle('hidden', !keys.includes(k));
-  const sz = S.sizes[S.layout] || {};
+  const sz = S.sizes[LAY()] || {};
   keys.forEach((k, i) => {
     const el = PANE[k]; P.insertBefore(el, $('hud')); el.style.flexGrow = sz[k] || DEFSZ[k];
     if (i < keys.length - 1) { const sp = document.createElement('div'); sp.className = 'split'; sp.innerHTML = '<i></i>'; sp.dataset.a = k; sp.dataset.b = keys[i + 1]; P.insertBefore(sp, $('hud')); bindSplit(sp); }
@@ -118,7 +120,7 @@ function bindSplit(sp) {
     e.preventDefault(); h.setPointerCapture(e.pointerId);
     const A = PANE[sp.dataset.a], B = PANE[sp.dataset.b], ha = A.clientHeight, hb = B.clientHeight, ga = +A.style.flexGrow, gb = +B.style.flexGrow, y0 = e.clientY, tot = ga + gb;
     h.onpointermove = ev => { const na = Math.max(60, Math.min(ha + hb - 60, ha + ev.clientY - y0)); A.style.flexGrow = tot * na / (ha + hb); B.style.flexGrow = tot * (ha + hb - na) / (ha + hb); dialCache = null; if (sp.dataset.a === 'm' || sp.dataset.b === 'm') GMap.resize(); };
-    h.onpointerup = () => { h.onpointermove = null; const keys = S.layout.split(''); S.sizes[S.layout] = Object.fromEntries(keys.map(k => [k, +PANE[k].style.flexGrow])); saveS(); GMap.resize(); };
+    h.onpointerup = () => { h.onpointermove = null; const keys = LAY().split(''); S.sizes[LAY()] = Object.fromEntries(keys.map(k => [k, +PANE[k].style.flexGrow])); saveS(); GMap.resize(); };
   };
 }
 
@@ -190,7 +192,7 @@ let follow = S.follow, mapOK = false, liveLL = [];
 const carImg = () => { try { return localStorage.getItem('gtrack.carimg') || ''; } catch (e) { return ''; } };
 function ensureMap() {
   if (mapOK) return;
-  mapOK = GMap.init('map', { style: S.tiles, carColor: S.carColor, carImg: carImg(), onClick: ll => seekByMap(ll.lat, ll.lng), onDrag: () => { follow = false; } });
+  mapOK = GMap.init('map', { style: S.tiles, carColor: S.carColor, carImg: carImg(), onClick: ll => seekByMap(ll.lat, ll.lng), onDrag: () => setFollow(false) });
   if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveLL); start3D(); }
 }
 // 3D車両（three.js）。読み込み完了までは2Dアイコンを表示
@@ -208,10 +210,37 @@ function start3D() {
 $('pitchBtn').onclick = () => { if (!mapOK) return; const on = GMap.getPitch() < 10; GMap.pitch(on ? 55 : 0); $('pitchBtn').textContent = on ? '2D' : '3D'; };
 function setTiles() { if (mapOK) GMap.setStyle(S.tiles); }
 function drawGates() { if (mapOK) GMap.setGates(S.gates, S.gateR); }
-function setCar(lat, lon, hdg) {
-  if (!mapOK) return; GMap.setCar(lat, lon, hdg);
-  if (follow) GMap.pan(lat, lon); else if (state.phase === 'play' && !GMap.inView(lat, lon)) GMap.pan(lat, lon);
+function setCar(lat, lon, hdg) { if (mapOK) GMap.setCar(lat, lon, hdg); }
+// ---- 車の表示位置と向き（毎フレーム）----
+// 向き: 目標方位へ一次遅れ（時定数 S.hdgTau 秒）で近づける。低速（7km/h未満）では方位を更新しない
+// 位置: 計測中は最後のGPS点から車速×経過時間で先読みし（GPSは約1秒ごと）、0.25秒の一次遅れで滑らかにつなぐ
+const view = { lat: null, lon: null, hdg: null, tgtHdg: null, lastTs: 0, lastPlayT: null };
+const wrap180 = a => ((a + 540) % 360) - 180;
+function setFollow(on) { follow = on; $('locBtn').classList.toggle('on', on); if (on) view.lastTs = 0; }
+function mapTick(ts) {
+  if (!mapOK) return;
+  const dt = view.lastTs ? Math.min(0.5, (ts - view.lastTs) / 1000) : 1; view.lastTs = ts;
+  let lat, lon, tgt = view.tgtHdg, snap = false;
+  if (state.phase === 'play' && state.play) {
+    const p = state.play, q = posAt(p, p.t); if (!q) return;
+    lat = q.lat; lon = q.lon; tgt = q.hdg;
+    if (view.lastPlayT == null || Math.abs(p.t - view.lastPlayT) > 2) snap = true; view.lastPlayT = p.t;
+  } else {
+    const g = state.gpsLast; if (!g) return; view.lastPlayT = null;
+    const el = Math.min(1.5, Math.max(0, (nowAbs() - state.gpsLastAbs) / 1000)), v = state.last.v || 0, h = (view.tgtHdg ?? 0) * Math.PI / 180;
+    const d = v > 1 ? v * el : 0;
+    lat = g.lat + d * Math.cos(h) / 111320; lon = g.lon + d * Math.sin(h) / (111320 * Math.cos(g.lat * Math.PI / 180));
+  }
+  if (tgt == null) tgt = view.hdg ?? 0;
+  if (view.hdg == null || snap) view.hdg = tgt; else view.hdg = (view.hdg + wrap180(tgt - view.hdg) * (1 - Math.exp(-dt / Math.max(0.05, S.hdgTau))) + 360) % 360;
+  if (view.lat == null || snap || state.phase === 'play') { view.lat = lat; view.lon = lon; }
+  else { const k = 1 - Math.exp(-dt / 0.25); view.lat += (lat - view.lat) * k; view.lon += (lon - view.lon) * k; }
+  GMap.setCar(view.lat, view.lon, view.hdg);
+  if (follow) GMap.view(view.lat, view.lon, S.mapHeadUp ? view.hdg : 0, S.mapHeadUp ? 0.3 : 0);
 }
+$('locBtn').onclick = () => { setFollow(true); toast(S.mapHeadUp ? '自車に追従（進行方向が上）' : '自車に追従（北が上）', 1500); };
+$('hdgBtn').onclick = () => { S.mapHeadUp = !S.mapHeadUp; saveS(); updHdgBtn(); if (!S.mapHeadUp && mapOK) GMap.view(view.lat ?? 35.68, view.lon ?? 139.76, 0, 0); };
+function updHdgBtn() { $('hdgBtn').textContent = S.mapHeadUp ? '進行↑' : '北↑'; }
 // 色: 青(低) → 水色 → 緑 → 黄 → 赤(高)
 const RAMP = [[0, [43, 108, 255]], [0.25, [34, 195, 230]], [0.5, [60, 207, 90]], [0.75, [245, 210, 58]], [1, [255, 59, 48]]];
 function ramp(x) { x = Math.max(0, Math.min(1, x)); for (let i = 1; i < RAMP.length; i++) if (x <= RAMP[i][0]) { const [a, ca] = RAMP[i - 1], [b, cb] = RAMP[i], k = (x - a) / (b - a); return '#' + ca.map((c, j) => Math.round(c + (cb[j] - c) * k).toString(16).padStart(2, '0')).join(''); } return '#ff3b30'; }
@@ -315,13 +344,14 @@ function onSample(tAbs, f, u, w) {
 function onFix(tAbs, g) {
   const tr = (tAbs - state.t0) / 1000, fx = Object.assign({ t: tr }, g);
   if (fx.hdg == null && state.gpsLast && C.dist(state.gpsLast, fx) > 2) fx.hdg = C.bearing(state.gpsLast, fx);
-  state.gpsLast = fx; state.gpsCnt++;
+  state.gpsLast = fx; state.gpsCnt++; state.gpsLastAbs = tAbs;
+  { const sp = g.spd != null ? g.spd : state.last.v; if (fx.hdg != null && sp > 2) view.tgtHdg = fx.hdg; }
   state.preG.push(Object.assign({ tAbs }, g)); while (state.preG.length > 2 && state.preG[1].tAbs < tAbs - (S.trigPre + 2) * 1000) state.preG.shift();
   if (state.proc) state.proc.gps(fx);
   const R = state.rec; if (R && !R.paused) R.gps.push(Object.assign({ t: (tAbs - R.t0) / 1000 }, g, { hdg: fx.hdg }));
   $('gpsTxt').textContent = `GPS ±${g.acc != null ? Math.round(g.acc) : '?'}m`;
   liveLL.push([g.lon, g.lat]); if (liveLL.length > 4000) liveLL.splice(0, 1000);
-  if (state.phase === 'live') { setCar(g.lat, g.lon, fx.hdg); if (mapOK) GMap.setLive(liveLL); }
+  if (state.phase === 'live' && mapOK) GMap.setLive(liveLL);
 }
 function newProc() {
   if (!state.calib) return; const old = state.proc;
@@ -443,7 +473,7 @@ let dialCache = null;
 const FONT = '"Arial Rounded MT Bold","Arial Black","Helvetica Neue",Arial,sans-serif';
 function fit(c) { const w = c.clientWidth, h = c.clientHeight; if (c.width !== Math.round(w * DPR) || c.height !== Math.round(h * DPR)) { c.width = Math.round(w * DPR); c.height = Math.round(h * DPR); return true; } return false; }
 // HUDが上に重なる場合はその高さを避けて配置
-const hudTop = k => $('hud').classList.contains('compact') && S.layout[0] === k ? $('hud').offsetHeight : 0;
+const hudTop = k => $('hud').classList.contains('compact') && LAY()[0] === k ? $('hud').offsetHeight : 0;
 function geo(W, H) { const top = hudTop('b'), h = H - top, D = Math.min(W * 0.985, h * 0.985), Ro = D / 2; return { cx: W / 2, cy: top + h / 2, Ro, Ri: Ro * 0.73, top }; }
 function arcText(x, txt, ang, r, cx, cy) {
   const w = [...txt].map(ch => x.measureText(ch).width), tot = w.reduce((a, b) => a + b, 0) * 1.04;
@@ -615,7 +645,7 @@ let lastProg = 0;
 function updMapPlay(force) {
   const p = state.play; if (!p || !mapOK) return; const now = performance.now(); if (!force && now - lastMapUpd < 80) return; lastMapUpd = now;
   if (!p.path) p.path = C.smoothPath(p.run.gps, 5);
-  const q = posAt(p, p.t); if (!q) return; setCar(q.lat, q.lon, q.hdg); GMap.setBubble(`${(q.dist / 1000).toFixed(2)}km`);
+  const q = posAt(p, p.t); if (!q) return; GMap.setBubble(`${(q.dist / 1000).toFixed(2)}km`);
   if (force || now - lastProg > 150) { lastProg = now; GMap.setProgress(p.t, S.trkProg); }
 }
 function loop(ts) {
@@ -636,7 +666,7 @@ function loop(ts) {
     cur = state.last; peak = state.peak;
     if (state.frame % 2 === 0) { state.trail.push([cur.ax, cur.ay]); while (state.trail.length > S.trailLen) state.trail.shift(); }
   }
-  drawBall(cur, cmps, peak); drawGraph(); hud(cur);
+  drawBall(cur, cmps, peak); drawGraph(); hud(cur); mapTick(ts);
 }
 
 // ================= 再生 =================
@@ -673,7 +703,7 @@ async function playRun(id, cmpIds) {
     if (mapOK) {
       const ll = run.gps.map(g => [g.lon, g.lat]); GMap.setLive([]); drawPlayTrack();
       GMap.setCmp(state.play.cmp.map(cm => ({ coords: cm.run.gps.map(g => [g.lon, g.lat]), color: cm.color === '#ffffff' ? '#555' : cm.color })));
-      if (ll.length > 1) { setTimeout(() => { GMap.resize(); GMap.fit(ll); }, 80); follow = false; }
+      if (ll.length > 1) { setTimeout(() => { GMap.resize(); GMap.zoom(16); }, 80); } setFollow(true); view.lastPlayT = null;
     }
     updMapPlay(true);
   } catch (e) { toast('読み込みエラー: ' + e.message, 4000); }
@@ -779,7 +809,7 @@ function applySettings(k) {
   if (['mode', 'bfc', 'filter', 'fc', 'zeroPhase', 'flipX', 'flipY', 'flipYaw'].includes(k)) { newProc(); if (state.play) reprocessPlay(); }
   if (k === 'maxG') dialCache = null;
   if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg'].includes(k)) drawPlayTrack(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg());
-  if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') follow = S.follow; if (k === 'gateR') drawGates();
+  if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
   if (k === 'markersOn') updMarkBtn(); if (k === 'wakeLock') reqWake();
   if (k === 'invert') toast('センサー符号は次回の0点合わせから反映されます');
 }
@@ -869,10 +899,10 @@ function optSheet() {
 }
 function modeSheet() {
   const mini = k => k.split('').map(c => `<i class="${c}" style="flex:${DEFSZ[c]}">${c === 'm' ? '地図' : c === 'b' ? 'G' : '波形'}</i>`).join('');
-  openSheet('表示モード (Mode)', `<div class="grp"><div class="lay">${LAYOUTS.map(([k, l]) => `<button data-l="${k}" class="${S.layout === k ? 'sel' : ''}">${mini(k)}<span>${l}</span></button>`).join('')}</div>
+  openSheet(state.phase === 'play' ? '表示モード（再生中）' : '表示モード（計測中）', `<div class="muted" style="padding:0 2px 8px">計測中と再生中で、別々の表示モードを記憶します。</div><div class="grp"><div class="lay">${LAYOUTS.map(([k, l]) => `<button data-l="${k}" class="${LAY() === k ? 'sel' : ''}">${mini(k)}<span>${l}</span></button>`).join('')}</div>
   <div class="muted" style="padding-bottom:10px">各表示の境目にある灰色のつまみを上下にドラッグすると大きさを変えられます（モードごとに記憶）。</div><div class="btns"><button class="btn g" id="szR">このモードの大きさを初期値に戻す</button></div></div>`, B => {
-    B.querySelectorAll('[data-l]').forEach(b => b.onclick = () => { S.layout = b.dataset.l; saveS(); closeSheet(); });
-    $('szR').onclick = () => { delete S.sizes[S.layout]; saveS(); closeSheet(); };
+    B.querySelectorAll('[data-l]').forEach(b => b.onclick = () => { S[state.phase === 'play' ? 'layoutPlay' : 'layout'] = b.dataset.l; saveS(); closeSheet(); });
+    $('szR').onclick = () => { delete S.sizes[LAY()]; saveS(); closeSheet(); };
   });
 }
 function graphSheet() {
@@ -885,7 +915,7 @@ function graphSheet() {
   });
 }
 function mapSheet() {
-  openSheet('地図 (Mode)', `<div class="grp">${row('地図の種類', sel('tiles', GStyle.LIST))}${row('軌跡の色分け（再生時）', sel('trackColor', [['G', 'G（合成）: 青=0G → 赤=高G'], ['speed', '速度: 青=低速 → 赤=高速'], ['none', '単色']]))}${row('軌跡が真っ赤になるG', num('trkGMax', 0.05, 0.1, 3))}${row('再生位置まで色付け（未走行はグレー）', chk('trkProg'))}${row('自車に追従', chk('follow'))}</div>
+  openSheet('地図 (Mode)', `<div class="grp">${row('地図の種類', sel('tiles', GStyle.LIST))}${row('軌跡の色分け（再生時）', sel('trackColor', [['G', 'G（合成）: 青=0G → 赤=高G'], ['speed', '速度: 青=低速 → 赤=高速'], ['none', '単色']]))}${row('軌跡が真っ赤になるG', num('trkGMax', 0.05, 0.1, 3))}${row('再生位置まで色付け（未走行はグレー）', chk('trkProg'))}${row('自車に追従（左下の◎ボタンでも戻れます）', chk('follow'))}${row('進行方向を上にする（車は上向きに固定）', chk('mapHeadUp'))}${row('向きの追従の滑らかさ（秒）', num('hdgTau', 0.1, 0.1, 3), '大きいほどゆっくり回る。ふらつく場合は大きく')}</div>
   <div class="grp"><div class="muted" style="padding:8px 0">再生中は、地図の軌跡をタップするとその地点の時刻へ移動します。</div></div>
   <div class="grp"><h3>GPSゲートを登録</h3><div class="btns"><button class="btn" id="gtCur">現在地をゲートに</button><button class="btn g" id="gtCtr">地図の中心をゲートに</button></div><div class="muted">登録したゲートは Opt. の「GPSゲート」で区間（ラップ）に設定します。地図の中心は、地図をドラッグして合わせてください。</div></div>
   <div class="grp"><div class="btns"><button class="btn g" id="fitT">軌跡全体を表示</button></div></div>`, B => {
@@ -893,7 +923,7 @@ function mapSheet() {
     const add = async (lat, lon) => { const name = await dlg('ゲート名', [{ t: '登録', v: 1, read: () => $('gtName').value || `G${S.gates.length + 1}` }, { t: 'キャンセル', v: 0, c: 'g' }], `<input type="text" id="gtName" value="G${S.gates.length + 1}" style="width:100%;max-width:none;margin-top:8px">`); if (!name) return; S.gates.push({ name, lat, lon }); saveS(); drawGates(); toast('ゲートを登録しました'); };
     $('gtCur').onclick = () => { const g = state.phase === 'play' ? posAt(state.play, state.play.t) : state.gpsLast; if (!g) return toast('位置がまだ取得できていません'); add(g.lat, g.lon); };
     $('gtCtr').onclick = () => { const c = GMap.center(); if (!c) return; add(c.lat, c.lon); };
-    $('fitT').onclick = () => { const ll = state.play ? state.play.run.gps.map(g => [g.lon, g.lat]) : liveLL; if (mapOK && ll.length > 1) { closeSheet(); follow = false; setTimeout(() => GMap.fit(ll), 100); } };
+    $('fitT').onclick = () => { const ll = state.play ? state.play.run.gps.map(g => [g.lon, g.lat]) : liveLL; if (mapOK && ll.length > 1) { closeSheet(); setFollow(false); setTimeout(() => GMap.fit(ll), 100); } };
   });
 }
 
@@ -987,6 +1017,6 @@ $('goDemo').onclick = () => goLive(true);
 $('goRuns').onclick = () => runsSheet();
 window.addEventListener('resize', () => { dialCache = null; GMap.resize(); });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
-applyColors(); recoverRuns(); bar(); requestAnimationFrame(loop);
+applyColors(); updHdgBtn(); setFollow(S.follow); recoverRuns(); bar(); requestAnimationFrame(loop);
 window.__gt = { state, S: () => S, C, DB };
 }

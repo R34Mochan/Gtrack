@@ -379,7 +379,7 @@
     const P = gps.map(g => [(g.lon - o.lon) * kx, (g.lat - o.lat) * ky]);
     const tan = i => { const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), dt = gps[b].t - gps[a].t; return dt > 0 && dt < 6 ? [(P[b][0] - P[a][0]) / dt, (P[b][1] - P[a][1]) / dt] : [0, 0]; };
     let px = null, py = null, dsum = 0;
-    const push = (t, x, y, hx, hy) => { if (px != null) dsum += Math.hypot(x - px, y - py); px = x; py = y; out.t.push(t); out.lat.push(o.lat + y / ky); out.lon.push(o.lon + x / kx); out.hdg.push(Math.hypot(hx, hy) > 0.05 ? (Math.atan2(hx, hy) / D2R + 360) % 360 : (out.hdg.length ? out.hdg[out.hdg.length - 1] : 0)); out.dist.push(dsum); };
+    const push = (t, x, y, hx, hy, dt) => { if (px != null) dsum += Math.hypot(x - px, y - py); px = x; py = y; out.t.push(t); out.lat.push(o.lat + y / ky); out.lon.push(o.lon + x / kx); out.hdg.push(Math.hypot(hx, hy) / (dt || 1) > 2 ? (Math.atan2(hx, hy) / D2R + 360) % 360 : (out.hdg.length ? out.hdg[out.hdg.length - 1] : 0)); out.dist.push(dsum); };
     for (let i = 0; i < n - 1; i++) {
       const a = gps[i], b = gps[i + 1], dt = b.t - a.t; if (!(dt > 0)) continue;
       const A = P[i], B = P[i + 1];
@@ -393,10 +393,10 @@
         const d00 = 6 * s2 - 6 * s, d10 = 3 * s2 - 4 * s + 1, d01 = -6 * s2 + 6 * s, d11 = 3 * s2 - 2 * s;
         const hx = lin ? B[0] - A[0] : d00 * A[0] + d10 * dt * m0[0] + d01 * B[0] + d11 * dt * m1[0];
         const hy = lin ? B[1] - A[1] : d00 * A[1] + d10 * dt * m0[1] + d01 * B[1] + d11 * dt * m1[1];
-        push(a.t + s * dt, x, y, hx, hy);
+        push(a.t + s * dt, x, y, hx, hy, dt);
       }
     }
-    const L = P[n - 1]; push(gps[n - 1].t, L[0], L[1], 0, 0);
+    const L = P[n - 1]; push(gps[n - 1].t, L[0], L[1], 0, 0, 1);
     return out;
   }
   root.Core = { G0, NS, D2R, dot, cross, norm, unit, mulRv, calibFromRest, calibForward, calibAngles, makeFilter, filtfilt, Processor, processRun, detectUSign, bisect, gpsAt, dist, bearing, toXY, fft, spectrum, peaks, speedIntervals, gatePasses, sectionTimes, consistency, integ, smoothPath };
