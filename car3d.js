@@ -1,0 +1,110 @@
+/* G track — 地図上の3D車両（three.js / MapLibre カスタムレイヤー）
+ * モデル: car/r34.gltf（BNR34 Z-tune。作者提供のアセットコルサ用データから外側の部品のみ変換）
+ */
+import * as THREE from 'three';
+import { GLTFLoader } from './three/jsm/loaders/GLTFLoader.js';
+import { RoomEnvironment } from './three/jsm/environments/RoomEnvironment.js';
+
+const CAR_LEN = 4.52; // m（モデルの全長）
+const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', rim: '#ffffff', size: 'fixed', px: 64, onState: null };
+const mats = { paint: [], rim: [] };
+
+function applyColors() {
+  mats.paint.forEach(m => m.color.set(st.paint));
+  mats.rim.forEach(m => m.color.set(st.rim));
+  if (st.map) st.map.triggerRepaint();
+}
+function status(s, p) { if (s === 'loading' && st.ready) return; if (st.onState) st.onState(s, p); }
+
+function load() {
+  if (st.loading || st.model) return; st.loading = true; status('loading', 0);
+  const mgr = new THREE.LoadingManager();
+  mgr.onProgress = (url, done, total) => status('loading', Math.round(done / total * 100));
+  new GLTFLoader(mgr).load('./car/r34.gltf', g => {
+    st.model = g.scene;
+    st.model.traverse(o => {
+      if (!o.isMesh) return;
+      const n = o.material.name;
+      if (n === 'EXT_CARPAINT') { mats.paint.push(o.material); o.material.metalness = 0.35; o.material.roughness = 0.38; }
+      if (n === 'Rim_Base') mats.rim.push(o.material);
+      o.frustumCulled = false;
+      // 外板に貼り付いた薄い部品（バッジ・ステッカー・シール）は少し手前に描いてちらつきを防ぐ
+      if (/badge|sticker|seams|rubber|plate|nismo|logo|text/i.test(n)) { o.material.polygonOffset = true; o.material.polygonOffsetFactor = -1; o.material.polygonOffsetUnits = -4; }
+    });
+    applyColors(); st.ready = true; st.loading = false; status('ready');
+    if (st.map) st.map.triggerRepaint();
+  }, ev => { if (ev.lengthComputable) status('loading', Math.round(ev.loaded / ev.total * 100)); }, err => { st.loading = false; status('error', String(err)); });
+}
+
+const layer = {
+  id: 'car3d', type: 'custom', renderingMode: '3d',
+  onAdd(map, gl) {
+    this.map = map;
+    this.camera = new THREE.Camera();
+    this.scene = new THREE.Scene();
+    // 地図の座標（メルカトル: x東・y南・z上）で照明を置く
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0x6a6a6a, 0.9); this.hemi.position.set(0, 0, 1); this.scene.add(this.hemi);
+    this.sun = new THREE.DirectionalLight(0xffffff, 1.8); this.scene.add(this.sun); this.scene.add(this.sun.target);
+    this.renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl, antialias: true });
+    this.renderer.autoClear = false;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping; this.renderer.toneMappingExposure = 1.0;
+    const pm = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture; pm.dispose();
+    this.scene.environmentIntensity = 0.7;
+    this.scene.environmentRotation.set(Math.PI / 2, 0, 0); // 映り込み環境の「上」を地図の上(z)に合わせる
+    this.renderer.resetState();
+    this.holder = new THREE.Group(); this.holder.matrixAutoUpdate = false; this.scene.add(this.holder);
+  },
+  render(gl, args) {
+    if (!st.enabled || !st.ready) return;
+    if (st.model.parent !== this.holder) this.holder.add(st.model);
+    const mc = maplibregl.MercatorCoordinate.fromLngLat([st.lng, st.lat], 0);
+    const mpu = mc.meterInMercatorCoordinateUnits();
+    let k = 1;
+    if (st.size === 'fixed') { // 画面上の全長が約 st.px ピクセルになるよう拡大（実寸より小さくはしない）
+      const mpp = 40075016.686 * Math.cos(st.lat * Math.PI / 180) / (512 * Math.pow(2, this.map.getZoom()));
+      k = Math.max(1, st.px * mpp / CAR_LEN);
+    }
+    const s = mpu * k;
+    // 描画用の「世界座標」= メルカトルの y を反転（x東・y北・z上の右手系）。モデル: Y上・Z前・X左
+    // 方位 hdg（北から時計回り）を向ける
+    const phi = (180 - st.hdg) * Math.PI / 180;
+    this.holder.matrix.makeTranslation(mc.x, -mc.y, mc.z)
+      .scale(new THREE.Vector3(s, s, s))
+      .multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2))
+      .multiply(new THREE.Matrix4().makeRotationY(phi));
+    this.holder.matrixWorldNeedsUpdate = true;
+    // 地図の投影行列 PV からカメラ位置 c を逆算（クリップ空間の (0,0,1,0) の逆像）し、
+    // view=T(-c), projection=PV·T(c) とする → 光の反射・映り込みが正しい視線方向で計算される
+    const pvArr = (args.defaultProjectionData && args.defaultProjectionData.mainMatrix) || args.modelViewProjectionMatrix;
+    const PV = new THREE.Matrix4().fromArray(pvArr).multiply(new THREE.Matrix4().makeScale(1, -1, 1)); // 世界座標→メルカトル→クリップ
+    const e = new THREE.Vector4(0, 0, 1, 0).applyMatrix4(PV.clone().invert());
+    const c = new THREE.Vector3(e.x / e.w, e.y / e.w, e.z / e.w);
+    this.camera.position.copy(c); this.camera.updateMatrixWorld(true);
+    this.camera.projectionMatrix.copy(PV).multiply(new THREE.Matrix4().makeTranslation(c.x, c.y, c.z));
+    this.camera.projectionMatrixInverse.copy(this.camera.projectionMatrix).invert();
+    // 太陽: 南西やや上から
+    const d = 100 * s; this.sun.target.position.set(mc.x, -mc.y, mc.z); this.sun.position.set(mc.x - 0.4 * d, -mc.y - 0.6 * d, mc.z + d);
+    this.sun.target.updateMatrixWorld();
+    this.renderer.resetState();
+    this.renderer.clearDepth(); // 地図の深度と切り離して車だけの奥行きで描く
+    this.renderer.render(this.scene, this.camera);
+  }
+};
+
+const Car3D = {
+  // map: MapLibre の Map。スタイル切替のたびに attach() を呼ぶ
+  attach(map) { st.map = map; if (!map.getLayer('car3d')) { try { map.addLayer(layer); } catch (e) { status('error', String(e)); } } },
+  enable(on, opts) {
+    Object.assign(st, opts || {}); st.enabled = !!on;
+    if (on) load();
+    applyColors();
+  },
+  setPose(lat, lon, hdg) { st.lat = lat; st.lng = lon; if (hdg != null && isFinite(hdg)) st.hdg = hdg; if (st.map) st.map.triggerRepaint(); },
+  setOpts(o) { Object.assign(st, o); applyColors(); },
+  isReady: () => st.ready && st.enabled,
+  onState(cb) { st.onState = cb; }
+};
+window.Car3D = Car3D;
+window.dispatchEvent(new Event('car3d-ready'));

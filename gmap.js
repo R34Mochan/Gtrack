@@ -46,6 +46,7 @@
     L({ id: 'live-line', type: 'line', source: 'live', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#2f6fdf', 'line-width': 5 } });
     L({ id: 'pts', type: 'circle', source: 'pts', paint: { 'circle-radius': 8, 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } });
     applyProg();
+    if (root.Car3D) root.Car3D.attach(map); // 3D車両は一番上に
   }
   function gateRadiusExpr() { // メートル → ピクセル（Web メルカトル: 156543 m/px @z0）
     const lat = data.gates.features[0] ? data.gates.features[0].geometry.coordinates[1] : 35, k = gateR / (156543.03 * Math.cos(lat * Math.PI / 180));
@@ -64,10 +65,11 @@
       if (map) return true;
       if (!root.maplibregl) { document.getElementById(container).innerHTML = '<div style="padding:60px 16px;color:#555;text-align:center">地図ライブラリを読み込めません（オフライン？）<br>Gと波形は使えます。</div>'; return false; }
       try {
-        map = new maplibregl.Map({ container, style: GStyle.get(o.style || 'apple'), center: [139.76, 35.68], zoom: 15, attributionControl: { compact: true }, dragRotate: false, pitchWithRotate: false, maxPitch: 60, fadeDuration: 0, localIdeographFontFamily: "'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif" });
+        map = new maplibregl.Map({ container, style: GStyle.get(o.style || 'apple'), center: [139.76, 35.68], zoom: 15, attributionControl: { compact: true }, dragRotate: false, pitchWithRotate: false, maxPitch: 60, fadeDuration: 0, canvasContextAttributes: { antialias: true }, localIdeographFontFamily: "'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif" });
       } catch (e) { document.getElementById(container).innerHTML = '<div style="padding:60px 16px;color:#555;text-align:center">この端末では地図を表示できません（WebGL非対応）</div>'; map = null; return false; }
       map.touchZoomRotate.disableRotation();
       map.on('style.load', () => { ready = true; overlays(); });
+      root.addEventListener('car3d-ready', () => { if (ready) root.Car3D.attach(map); });
       map.on('click', e => opts.onClick && opts.onClick(e.lngLat, e.point));
       map.on('dragstart', () => opts.onDrag && opts.onDrag());
       map.on('error', e => { if (opts.onError) opts.onError(e); });
@@ -80,7 +82,10 @@
     setStyle(k) { if (!map) return; ready = false; map.setStyle(GStyle.get(k), { diff: false }); },
     resize() { if (map) map.resize(); },
     setCarLook,
-    setCar(lat, lon, hdg) { if (!map) return; carMk.setLngLat([lon, lat]); bubMk.setLngLat([lon, lat]); if (hdg != null && isFinite(hdg)) carMk.setRotation(hdg); },
+    setCar(lat, lon, hdg) { if (!map) return; carMk.setLngLat([lon, lat]); bubMk.setLngLat([lon, lat]); if (hdg != null && isFinite(hdg)) carMk.setRotation(hdg); if (root.Car3D) root.Car3D.setPose(lat, lon, hdg); },
+    set2D(v) { if (carEl) carEl.style.display = v ? '' : 'none'; },
+    pitch(deg) { if (map) map.easeTo({ pitch: deg, duration: 500 }); },
+    getPitch: () => map ? map.getPitch() : 0,
     setBubble(txt) { if (!bubEl) return; if (txt == null) bubEl.classList.add('hidden'); else { bubEl.textContent = txt; bubEl.classList.remove('hidden'); } },
     pan(lat, lon) { if (map) map.jumpTo({ center: [lon, lat] }); },
     inView(lat, lon, pad) { if (!map) return true; const p = map.project([lon, lat]), c = map.getContainer(), m = Math.min(c.clientWidth, c.clientHeight) * (pad || 0.12); return p.x > m && p.y > m && p.x < c.clientWidth - m && p.y < c.clientHeight - m; },

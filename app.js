@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.2.0';
+const VER = '1.3.0';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -24,14 +24,14 @@ const DEF = {
   gates: [], sections: [], gateR: 15,
   markersOn: false, markerLabels: '段差,異音,振動,その他',
   tiles: 'apple', follow: true, trackColor: 'G', trkGMax: 0.5, trkProg: true, recMode: 'manual', sv: 3, playSpan: 0,
-  carColor: '#2d5b9a',
+  carColor: '#0a3d9e', rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
   col: { G: '#f0a868', gx: '#86c98a', gy: '#7fb2e5', gz: '#86d0c8', yaw: '#c9a3e0', spd: '#e9d77a' },
   vehicle: '', condition: '',
   layout: 'mbg', sizes: {},
   gch: { spd: true, G: true, yaw: true, gx: false, gy: false, gz: false }, span: 30, spdMax: 120, yawMax: 1.0, gGraphMax: 0, playRate: 1
 };
 let S = Object.assign({}, DEF);
-try { const s = JSON.parse(localStorage.getItem('gtrack.settings') || '{}'); S = Object.assign({}, DEF, s); S.gch = Object.assign({}, DEF.gch, s.gch || {}); S.col = Object.assign({}, DEF.col, s.col || {}); if (!s.sv || s.sv < 3) { S.tiles = 'apple'; S.trackColor = 'G'; S.sv = 3; } } catch (e) { }
+try { const s = JSON.parse(localStorage.getItem('gtrack.settings') || '{}'); S = Object.assign({}, DEF, s); S.gch = Object.assign({}, DEF.gch, s.gch || {}); S.col = Object.assign({}, DEF.col, s.col || {}); if (!s.sv || s.sv < 3) { S.tiles = 'apple'; S.trackColor = 'G'; } if (!s.sv || s.sv < 4) { S.carColor = DEF.carColor; S.sv = 4; } } catch (e) { }
 const saveS = () => { try { localStorage.setItem('gtrack.settings', JSON.stringify(S)); } catch (e) { } };
 const procSet = () => ({ mode: S.mode, bfc: S.bfc, filter: S.filter, fc: S.fc, zeroPhase: S.zeroPhase, flipX: S.flipX, flipY: S.flipY, flipYaw: S.flipYaw });
 const gGraphMax = () => S.gGraphMax > 0 ? S.gGraphMax : S.maxG * 1.5;
@@ -191,8 +191,21 @@ const carImg = () => { try { return localStorage.getItem('gtrack.carimg') || '';
 function ensureMap() {
   if (mapOK) return;
   mapOK = GMap.init('map', { style: S.tiles, carColor: S.carColor, carImg: carImg(), onClick: ll => seekByMap(ll.lat, ll.lng), onDrag: () => { follow = false; } });
-  if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveLL); }
+  if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveLL); start3D(); }
 }
+// 3D車両（three.js）。読み込み完了までは2Dアイコンを表示
+const car3dOpts = () => ({ paint: S.carColor, rim: S.rimColor, size: S.carSize, px: S.carPx });
+function start3D() {
+  if (!window.Car3D) { window.addEventListener('car3d-ready', start3D, { once: true }); return; }
+  Car3D.onState((s, p) => {
+    const m = $('car3dMsg');
+    if (s === 'loading') { m.textContent = `3D車両を読み込み中… ${p || 0}%`; m.classList.remove('hidden'); }
+    else if (s === 'ready') { m.classList.add('hidden'); GMap.set2D(!S.car3d); }
+    else { m.textContent = '3D車両を読み込めませんでした（2Dで表示）'; m.classList.remove('hidden'); setTimeout(() => m.classList.add('hidden'), 4000); GMap.set2D(true); }
+  });
+  Car3D.enable(S.car3d, car3dOpts()); if (!S.car3d || !Car3D.isReady()) GMap.set2D(true); else GMap.set2D(false);
+}
+$('pitchBtn').onclick = () => { if (!mapOK) return; const on = GMap.getPitch() < 10; GMap.pitch(on ? 55 : 0); $('pitchBtn').textContent = on ? '2D' : '3D'; };
 function setTiles() { if (mapOK) GMap.setStyle(S.tiles); }
 function drawGates() { if (mapOK) GMap.setGates(S.gates, S.gateR); }
 function setCar(lat, lon, hdg) {
@@ -765,10 +778,13 @@ function bindSettings(B, after) {
 function applySettings(k) {
   if (['mode', 'bfc', 'filter', 'fc', 'zeroPhase', 'flipX', 'flipY', 'flipYaw'].includes(k)) { newProc(); if (state.play) reprocessPlay(); }
   if (k === 'maxG') dialCache = null;
-  if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg'].includes(k)) drawPlayTrack(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg()); if (k === 'follow') follow = S.follow; if (k === 'gateR') drawGates();
+  if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg'].includes(k)) drawPlayTrack(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg());
+  if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') follow = S.follow; if (k === 'gateR') drawGates();
   if (k === 'markersOn') updMarkBtn(); if (k === 'wakeLock') reqWake();
   if (k === 'invert') toast('センサー符号は次回の0点合わせから反映されます');
 }
+const PAINTS = [['#0a3d9e', 'ベイサイドブルー'], ['#1b1660', 'ミッドナイトパープルIII'], ['#b4b6b8', 'Zチューンシルバー'], ['#121316', 'ブラックパール'], ['#8e937a', 'ミレニアムジェイド'], ['#e8e8e6', 'ニスモホワイト']];
+const RIMS = [['#ffffff', '元の色'], ['#5a5e66', 'ガンメタ'], ['#2a2a2c', 'ブラック'], ['#b08a4a', 'ブロンズ'], ['#d9dde3', 'ハイパーシルバー']];
 function optSheet() {
   const c = state.calib, ang = c ? C.calibAngles(c) : null;
   const iv = S.intervals.map((v, i) => `<div class="row"><label>${v.type === 'acc' ? '加速' : '減速'} ${v.from}→${v.to} km/h</label><button class="btn g" data-del-iv="${i}">削除</button></div>`).join('');
@@ -787,7 +803,14 @@ function optSheet() {
   </div>
   <div class="grp"><h3>表示色（数値・波形）</h3>${Object.entries(CH).map(([k, v]) => row(v[1], `<input type="color" data-col="${k}" value="${colOf(k)}" style="width:56px;height:36px;border:0;background:none">`)).join('')}
     <div class="btns"><button class="btn g" id="colR">初期色に戻す</button></div></div>
-  <div class="grp"><h3>地図の車アイコン</h3>${row('車の色', `<input type="color" data-k="carColor" value="${esc(S.carColor)}" style="width:56px;height:36px;border:0;background:none">`)}
+  <div class="grp"><h3>地図の車</h3>${row('3Dモデル（R34）で表示', chk('car3d'), '初回は約22MBを読み込みます（2回目以降は端末に保存）')}
+    ${row('車の大きさ', sel('carSize', [['fixed', '見やすい大きさ（ズームしても一定）'], ['real', '実寸']]))}
+    ${row('見やすい大きさの全長（px）', num('carPx', 4, 24, 200))}
+    ${row('ボディ色', `<input type="color" data-k="carColor" value="${esc(S.carColor)}" style="width:56px;height:36px;border:0;background:none">`)}
+    <div class="btns">${PAINTS.map(([c, l]) => `<button class="btn g" data-paint="${c}" style="padding:6px 10px"><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${c};border:1px solid #999;vertical-align:-2px;margin-right:4px"></span>${l}</button>`).join('')}</div>
+    ${row('ホイール色', `<input type="color" data-k="rimColor" value="${esc(S.rimColor)}" style="width:56px;height:36px;border:0;background:none">`, '白＝元の色のまま')}
+    <div class="btns">${RIMS.map(([c, l]) => `<button class="btn g" data-rim="${c}" style="padding:6px 10px"><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${c};border:1px solid #999;vertical-align:-2px;margin-right:4px"></span>${l}</button>`).join('')}</div>
+    <div class="muted" style="padding-bottom:8px">ボディ色のプリセットは、元データの塗装見本画像から取った近似色です。下の「自分の画像を使う」は3D表示をオフにした時の2Dアイコン用です。</div>
     ${row('自分の画像を使う', `<label class="btn g">画像を選ぶ<input type="file" id="carF" accept="image/*" hidden></label>`, '真上から見た画像で、車の前が上向きのものを選んでください')}
     ${carImg() ? '<div class="btns"><button class="btn g" id="carX">画像をやめて標準の車に戻す</button></div>' : ''}</div>
   <div class="grp"><h3>補正・フィルタ</h3>
@@ -828,6 +851,8 @@ function optSheet() {
     <div class="btns"><button class="btn g" id="rstS">設定を初期値に戻す</button></div></div>`, B => {
     bindSettings(B);
     B.querySelectorAll('[data-col]').forEach(el => el.oninput = () => { S.col[el.dataset.col] = el.value; saveS(); applyColors(); });
+    B.querySelectorAll('[data-paint]').forEach(b => b.onclick = () => { S.carColor = b.dataset.paint; saveS(); applySettings('carColor'); optSheet(); });
+    B.querySelectorAll('[data-rim]').forEach(b => b.onclick = () => { S.rimColor = b.dataset.rim; saveS(); applySettings('rimColor'); optSheet(); });
     $('colR').onclick = () => { S.col = Object.assign({}, DEF.col); saveS(); applyColors(); optSheet(); };
     $('carF').onchange = e => { const f = e.target.files[0]; if (!f) return; const img = new Image(); img.onload = () => { const k = Math.min(1, 160 / Math.max(img.width, img.height)), cv = document.createElement('canvas'); cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k); cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); const u = cv.toDataURL('image/png'); try { localStorage.setItem('gtrack.carimg', u); } catch (er) { return toast('画像を保存できませんでした'); } if (mapOK) GMap.setCarLook(S.carColor, u); toast('車の画像を変更しました'); optSheet(); }; img.src = URL.createObjectURL(f); };
     if ($('carX')) $('carX').onclick = () => { try { localStorage.removeItem('gtrack.carimg'); } catch (e) { } if (mapOK) GMap.setCarLook(S.carColor, ''); optSheet(); };
