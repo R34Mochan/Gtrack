@@ -53,11 +53,11 @@
     return ['interpolate', ['exponential', 2], ['zoom'], 0, k, 22, k * Math.pow(2, 22)];
   }
   function applyProg() {
-    if (!ready || !map.getLayer('trk-done')) return;
+    if (!ready || !map.style || !map.getLayer('trk-done')) return;
     if (!progOn) { map.setFilter('trk-done', null); map.setFilter('trk-rest', ['==', 1, 0]); return; }
     map.setFilter('trk-done', ['<=', ['get', 't0'], prog]); map.setFilter('trk-rest', ['>', ['get', 't0'], prog]);
   }
-  function setData(k, d) { data[k] = d; if (ready && map.getSource(k)) map.getSource(k).setData(d); }
+  function setData(k, d) { data[k] = d; if (ready && map.style && map.getSource(k)) map.getSource(k).setData(d); }
   const GM = {
     ok: () => !!map,
     init(container, o) {
@@ -113,7 +113,7 @@
     setProgress(t, on) { prog = t; progOn = on !== false; applyProg(); },
     setLive(coords) { setData('live', fc(coords.length > 1 ? [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } }] : [])); },
     setCmp(list) { setData('cmp', fc(list.filter(l => l.coords.length > 1).map(l => ({ type: 'Feature', properties: { c: l.color }, geometry: { type: 'LineString', coordinates: l.coords } })))); },
-    setGates(gates, r) { gateR = r; setData('gates', fc(gates.map(g => ({ type: 'Feature', properties: { name: g.name }, geometry: { type: 'Point', coordinates: [g.lon, g.lat] } })))); if (ready && map.getLayer('gate-fill')) map.setPaintProperty('gate-fill', 'circle-radius', gateRadiusExpr()); }
+    setGates(gates, r) { gateR = r; setData('gates', fc(gates.map(g => ({ type: 'Feature', properties: { name: g.name }, geometry: { type: 'Point', coordinates: [g.lon, g.lat] } })))); if (ready && map.style && map.getLayer('gate-fill')) map.setPaintProperty('gate-fill', 'circle-radius', gateRadiusExpr()); }
   };
   root.GMap = GM;
 })(window);

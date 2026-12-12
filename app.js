@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.4.0';
+const VER = '1.5.0';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -15,8 +15,9 @@ const f2 = (x, d = 2) => (isFinite(x) ? x : 0).toFixed(d);
 
 // ================= 設定 =================
 const DEF = {
-  maxG: 0.4, trailLen: 14, showPeak: true, showGz: true,
-  mode: 'B', bfc: 0.1, filter: 'bw2', fc: 5, zeroPhase: true,
+  maxG: 0.4, trailLen: 14, showPeak: true,
+  hv: { gx: true, gy: true, yaw: true, spd: true, gz: false, G: false }, yawUnit: 'deg',
+  mode: 'B', bfc: 0.1, filter: 'bw2', fc: 2, zeroPhase: true,
   invert: 'auto', flipX: false, flipY: false, flipYaw: false,
   trigThr: 0.3, trigStop: 0.1, trigHold: 5, trigPre: 5, trigMaxMin: 30,
   wakeLock: true, geocode: true,
@@ -26,13 +27,15 @@ const DEF = {
   tiles: 'apple', follow: true, trackColor: 'G', trkGMax: 0.5, trkProg: true, recMode: 'manual', sv: 3, playSpan: 0,
   mapHeadUp: true, layoutPlay: 'mg', hdgTau: 0.8,
   carColor: '#0a3d9e', rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
-  col: { G: '#f0a868', gx: '#86c98a', gy: '#7fb2e5', gz: '#86d0c8', yaw: '#c9a3e0', spd: '#e9d77a' },
+  col: { G: '#f0a868', gx: '#e6c86e', gy: '#ef6b6b', gz: '#86d0c8', yaw: '#8fd19e', yacc: '#f0964f', spd: '#6cc6d9' },
   vehicle: '', condition: '',
   layout: 'mbg', sizes: {},
-  gch: { spd: true, G: true, yaw: true, gx: false, gy: false, gz: false }, span: 30, spdMax: 120, yawMax: 1.0, gGraphMax: 0, playRate: 1
+  gch: { spd: true, gx: true, gy: true, yaw: true, yacc: false, gz: false, G: false }, span: 30, spdMax: 120, yawMax: 0.5, gGraphMax: 0, playRate: 1
 };
 let S = Object.assign({}, DEF);
-try { const s = JSON.parse(localStorage.getItem('gtrack.settings') || '{}'); S = Object.assign({}, DEF, s); S.gch = Object.assign({}, DEF.gch, s.gch || {}); S.col = Object.assign({}, DEF.col, s.col || {}); if (!s.sv || s.sv < 3) { S.tiles = 'apple'; S.trackColor = 'G'; } if (!s.sv || s.sv < 4) { S.carColor = DEF.carColor; S.sv = 4; } } catch (e) { }
+try { const s = JSON.parse(localStorage.getItem('gtrack.settings') || '{}'); S = Object.assign({}, DEF, s); S.gch = Object.assign({}, DEF.gch, s.gch || {}); S.col = Object.assign({}, DEF.col, s.col || {}); if (!s.sv || s.sv < 3) { S.tiles = 'apple'; S.trackColor = 'G'; } if (!s.sv || s.sv < 4) { S.carColor = DEF.carColor; }
+  if (!s.sv || s.sv < 5) { S.gch = Object.assign({}, DEF.gch); S.col = Object.assign({}, DEF.col); if (!s.fc || s.fc === 5) S.fc = 2; if (s.showGz) S.hv.gz = true; if (!s.yawMax || s.yawMax === 1) S.yawMax = 0.5; S.sv = 5; }
+  S.hv = Object.assign({}, DEF.hv, S.hv); } catch (e) { }
 const saveS = () => { try { localStorage.setItem('gtrack.settings', JSON.stringify(S)); } catch (e) { } };
 const procSet = () => ({ mode: S.mode, bfc: S.bfc, filter: S.filter, fc: S.fc, zeroPhase: S.zeroPhase, flipX: S.flipX, flipY: S.flipY, flipYaw: S.flipYaw });
 const gGraphMax = () => S.gGraphMax > 0 ? S.gGraphMax : S.maxG * 1.5;
@@ -105,12 +108,11 @@ function layout() {
   for (const k in PANE) PANE[k].classList.toggle('hidden', !keys.includes(k));
   const sz = S.sizes[LAY()] || {};
   keys.forEach((k, i) => {
-    const el = PANE[k]; P.insertBefore(el, $('hud')); el.style.flexGrow = sz[k] || DEFSZ[k];
-    if (i < keys.length - 1) { const sp = document.createElement('div'); sp.className = 'split'; sp.innerHTML = '<i></i>'; sp.dataset.a = k; sp.dataset.b = keys[i + 1]; P.insertBefore(sp, $('hud')); bindSplit(sp); }
+    const el = PANE[k]; P.appendChild(el); el.style.flexGrow = sz[k] || DEFSZ[k];
+    if (i < keys.length - 1) { const sp = document.createElement('div'); sp.className = 'split'; sp.innerHTML = '<i></i>'; sp.dataset.a = k; sp.dataset.b = keys[i + 1]; P.insertBefore(sp, el.nextSibling); bindSplit(sp); }
   });
   if (keys.includes('m')) { ensureMap(); if (mapOK && state.phase === 'play' && state.play && !state.play.drawn) drawPlayTrack(); }
   if (mapOK) setTimeout(() => GMap.resize(), 60);
-  $('hud').classList.toggle('compact', keys[0] !== 'm');
   $('gpsTxt').classList.toggle('hidden', state.phase === 'play');
   dialCache = null;
 }
@@ -473,7 +475,7 @@ let dialCache = null;
 const FONT = '"Arial Rounded MT Bold","Arial Black","Helvetica Neue",Arial,sans-serif';
 function fit(c) { const w = c.clientWidth, h = c.clientHeight; if (c.width !== Math.round(w * DPR) || c.height !== Math.round(h * DPR)) { c.width = Math.round(w * DPR); c.height = Math.round(h * DPR); return true; } return false; }
 // HUDが上に重なる場合はその高さを避けて配置
-const hudTop = k => $('hud').classList.contains('compact') && LAY()[0] === k ? $('hud').offsetHeight : 0;
+const hudTop = () => 0; // 数値は上のバーに固定表示（地図やGボールには重ねない）
 function geo(W, H) { const top = hudTop('b'), h = H - top, D = Math.min(W * 0.985, h * 0.985), Ro = D / 2; return { cx: W / 2, cy: top + h / 2, Ro, Ri: Ro * 0.73, top }; }
 function arcText(x, txt, ang, r, cx, cy) {
   const w = [...txt].map(ch => x.measureText(ch).width), tot = w.reduce((a, b) => a + b, 0) * 1.04;
@@ -557,56 +559,102 @@ function drawBall(cur, cmps, peak) {
 }
 
 // ================= 描画: 波形 =================
-const CH = { spd: [0, '速度'], G: [0, 'G（合成）'], yaw: [0, 'ヨーレート'], gx: [0, 'Gx（前後）'], gy: [0, 'Gy（左右）'], gz: [0, 'Gz（上下）'] };
+const CH = { spd: [0, '車速'], gx: [0, '前後G'], gy: [0, '横G'], yaw: [0, 'ヨーレート'], yacc: [0, 'ヨー角加速度（波形のみ）'], gz: [0, '上下G'], G: [0, '合成G'] };
 const colOf = k => S.col[k] || DEF.col[k];
 const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
 function applyColors() {
-  const m = { vG: 'G', vX: 'gx', vY: 'gy', vZ: 'gz', vW: 'yaw' };
+  const m = { vG: 'G', vX: 'gx', vY: 'gy', vZ: 'gz', vW: 'yaw', spd: 'spd' };
   for (const id in m) { const el = $(id); el.style.color = colOf(m[id]); el.previousElementSibling.style.color = colOf(m[id]); }
-  $('spd').style.color = colOf('spd');
+  applyHV();
 }
-function chVal(d, k, i) { return k === 'spd' ? d.v[i] * 3.6 : k === 'G' ? d.G[i] : k === 'yaw' ? d.yaw[i] : k === 'gx' ? d.ax[i] : k === 'gy' ? d.ay[i] : d.az[i]; }
-function chY(k, v, H) { const gm = gGraphMax(); if (k === 'spd') return H - v / S.spdMax * H * 0.95; if (k === 'G') return H - v / gm * H; if (k === 'yaw') return H / 2 - v / S.yawMax * H / 2; return H / 2 - v / gm * H / 2; }
-function series(x, d, k, i0, i1, ts, span, W, H, off, dashed, color) {
-  const cols = new Map();
-  for (let i = i0; i <= i1; i++) { const px = Math.round((d.t[i] - off - ts) / span * W); const v = chVal(d, k, i); const c = cols.get(px); if (!c) cols.set(px, [v, v]); else { if (v < c[0]) c[0] = v; if (v > c[1]) c[1] = v; } }
-  const keys = [...cols.keys()].sort((a, b) => a - b); if (!keys.length) return;
-  x.strokeStyle = color || colOf(k); x.setLineDash(dashed ? [7, 5] : []); x.lineWidth = dashed ? 1.6 : 2;
-  if (k === 'G' && !dashed) { x.beginPath(); x.moveTo(keys[0], H); for (const px of keys) x.lineTo(px, chY(k, cols.get(px)[1], H)); x.lineTo(keys[keys.length - 1], H); x.closePath(); x.fillStyle = rgba(colOf('G'), 0.32); x.fill(); x.strokeStyle = colOf('G'); x.lineWidth = 1.2; x.stroke(); x.setLineDash([]); return; }
-  x.beginPath(); keys.forEach((px, j) => { const [a, b] = cols.get(px); const ya = chY(k, a, H), yb = chY(k, b, H); j ? x.lineTo(px, ya) : x.moveTo(px, ya); if (yb !== ya) x.lineTo(px, yb); }); x.stroke(); x.setLineDash([]);
+// 上のバーに出す項目（オン/オフ）
+const HV = [['gx', '前後G'], ['gy', '横G'], ['yaw', 'ヨーレート'], ['spd', '車速'], ['gz', '上下G'], ['G', '合成G']];
+function applyHV() {
+  document.querySelectorAll('#hudV .hv').forEach(e => e.classList.toggle('hidden', !S.hv[e.dataset.k]));
+  $('uW').textContent = S.yawUnit === 'rad' ? 'rad/s' : '°/s';
+}
+function hvSheet() {
+  openSheet('上のバーに表示する項目', `<div class="grp">${HV.map(([k, l]) => row(l, `<input type="checkbox" data-hv="${k}" ${S.hv[k] ? 'checked' : ''}>`)).join('')}${row('ヨーレートの単位', sel('yawUnit', [['deg', '°/s'], ['rad', 'rad/s']]))}</div><div class="muted">上のバーをタップしても、この画面を開けます。</div>`, B => {
+    B.querySelectorAll('[data-hv]').forEach(el => el.onchange = () => { S.hv[el.dataset.hv] = el.checked; saveS(); applyHV(); });
+    bindSettings(B, k => { if (k === 'yawUnit') { applyHV(); if (state.play) state.play.rng = null; } });
+  });
+}
+$('hudV').onclick = () => hvSheet();
+// ---- 波形: 項目ごとに段を分けて縦に並べる（参考: 段組みのテレメトリ表示）----
+const PANELS = ['spd', 'gx', 'gy', 'yaw', 'yacc', 'gz', 'G'];
+const yawK = () => S.yawUnit === 'rad' ? 1 : 180 / Math.PI;
+const PNAME = k => ({ spd: 'SPEED (km/h)', gx: 'LON G (G)', gy: 'LAT G (G)', gz: 'VERT G (G)', G: 'TOTAL G (G)', yaw: `YAW RATE (${S.yawUnit === 'rad' ? 'rad/s' : '°/s'})`, yacc: `YAW ACC (${S.yawUnit === 'rad' ? 'rad/s²' : '°/s²'})` }[k]);
+function chVal(d, k, i) {
+  if (k === 'spd') return d.v[i] * 3.6; if (k === 'G') return d.G[i]; if (k === 'gx') return d.ax[i]; if (k === 'gy') return d.ay[i]; if (k === 'gz') return d.az[i];
+  if (k === 'yaw') return d.yaw[i] * yawK();
+  // ヨー角加速度: 約0.1秒離れた2点の差分
+  let j = i - 6; if (j < 0) j = 0; const dt = d.t[i] - d.t[j]; return dt > 0 ? (d.yaw[i] - d.yaw[j]) / dt * yawK() : 0;
+}
+const niceCeil = v => { const p = Math.pow(10, Math.floor(Math.log10(Math.max(v, 1e-6)))); for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (v <= m * p * 1.0001) return m * p; return 10 * p; };
+// 縦軸の範囲: 再生時は記録全体の最大値に合わせる / 計測中は設定値で固定
+function pRange(k, d, isPlay, p) {
+  const fixed = { spd: S.spdMax, gx: S.maxG * 1.5, gy: S.maxG * 1.5, gz: 0.5, G: S.maxG * 1.5, yaw: S.yawMax * yawK(), yacc: S.yawMax * yawK() * 3 }[k];
+  if (!isPlay) return fixed;
+  p.rng = p.rng || {}; const key = k + S.yawUnit; if (p.rng[key]) return p.rng[key];
+  let m = 0; const step = Math.max(1, Math.floor(d.n / 4000)); for (let i = 0; i < d.n; i += step) { const v = Math.abs(chVal(d, k, i)); if (v > m) m = v; }
+  const floor = { spd: 20, gx: 0.2, gy: 0.2, gz: 0.1, G: 0.2, yaw: 5 * (yawK() > 1 ? 1 : 1 / 57.3), yacc: 20 * (yawK() > 1 ? 1 : 1 / 57.3) }[k];
+  return (p.rng[key] = niceCeil(Math.max(m * 1.08, floor)));
+}
+// 1ピクセル列ごとの平均値で描く（最大/最小の帯で描くとノイズが太く見えるため）
+function pline(x, d, k, i0, i1, ts, span, W, yOf, off, style) {
+  const n = Math.ceil(W) + 1, sum = new Float64Array(n), cnt = new Uint16Array(n);
+  for (let i = i0; i <= i1; i++) { const px = Math.round((d.t[i] - off - ts) / span * W); if (px < 0 || px >= n) continue; sum[px] += chVal(d, k, i); cnt[px]++; }
+  x.beginPath(); let first = true;
+  for (let px = 0; px < n; px++) { if (!cnt[px]) continue; const y = yOf(sum[px] / cnt[px]); first ? x.moveTo(px, y) : x.lineTo(px, y); first = false; }
+  x.strokeStyle = style.color; x.lineWidth = style.w || 1.6; x.setLineDash(style.dash || []); x.globalAlpha = style.a || 1; x.stroke(); x.setLineDash([]); x.globalAlpha = 1;
 }
 let lastGraph = { ts: 0, span: 1, W: 1 };
 function drawGraph() {
   const c = $('cGraph'); if (!c.offsetParent) return; fit(c);
   const W = c.clientWidth, H = c.clientHeight, x = c.getContext('2d'); x.setTransform(DPR, 0, 0, DPR, 0, 0);
-  x.fillStyle = '#000'; x.fillRect(0, 0, W, H);
-  const cell = H / 10; x.strokeStyle = '#1e7a1e'; x.lineWidth = 1.4; x.beginPath();
-  for (let y = cell; y < H; y += cell) { x.moveTo(0, Math.round(y) + .5); x.lineTo(W, Math.round(y) + .5); }
-  for (let px = cell; px < W; px += cell) { x.moveTo(Math.round(px) + .5, 0); x.lineTo(Math.round(px) + .5, H); }
-  x.stroke();
+  x.fillStyle = '#0e0f12'; x.fillRect(0, 0, W, H);
+  const isPlay = state.phase === 'play' && state.play, p = state.play;
   let d, tc, ts, span = S.span, cmps = [], marks = [], head = '', el = 0, cursor;
-  if (state.phase === 'play' && state.play) { const p = state.play; d = p.d; tc = p.t; if (S.playSpan > 0) { span = S.playSpan; ts = tc - span / 2; cursor = W / 2; } else { span = (d.t[d.n - 1] - d.t[0]) * 1.02 || 1; ts = d.t[0] - span * 0.01; cursor = (tc - ts) / span * W; } cmps = p.cmp; marks = p.run.markers || []; const g = C.gpsAt(p.run.gps, tc); const nm = p.run.meta.name.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s*/, ''); head = `${fmtDT(p.run.meta.start + tc * 1000)} ${g && g.alt != null ? '(' + Math.round(g.alt) + 'm)' : ''}${nm ? '- ' + nm : ''}`; el = tc - d.t[0]; }
-  else { const L = state.live; d = { t: L.t, ax: L.ax, ay: L.ay, az: L.az, yaw: L.yaw, v: L.v, G: L.G, n: L.t.length }; if (!d.n) return; span = S.span > 0 ? S.span : 30; tc = d.t[d.n - 1]; ts = tc - span; cursor = W - 2; head = `${fmtDT(Date.now())} ${state.gpsLast && state.gpsLast.alt != null ? '(' + Math.round(state.gpsLast.alt) + 'm)' : ''}- ${state.demo ? 'DEMO' : 'LIVE'}`; el = state.rec ? (nowAbs() - state.rec.t0) / 1000 : tc; }
+  if (isPlay) { d = p.d; tc = p.t; if (S.playSpan > 0) { span = S.playSpan; ts = tc - span / 2; cursor = W / 2; } else { span = (d.t[d.n - 1] - d.t[0]) * 1.02 || 1; ts = d.t[0] - span * 0.01; cursor = (tc - ts) / span * W; } cmps = p.cmp; marks = p.run.markers || []; const g = C.gpsAt(p.run.gps, tc); head = `${fmtDT(p.run.meta.start + tc * 1000)}${g && g.alt != null ? ' · ' + Math.round(g.alt) + 'm' : ''}`; el = tc - d.t[0]; }
+  else { const L = state.live; d = { t: L.t, ax: L.ax, ay: L.ay, az: L.az, yaw: L.yaw, v: L.v, G: L.G, n: L.t.length }; if (!d.n) return; span = S.span > 0 ? S.span : 30; tc = d.t[d.n - 1]; ts = tc - span; cursor = W - 2; head = `${fmtDT(Date.now())} · ${state.demo ? 'DEMO' : 'LIVE'}`; el = state.rec ? (nowAbs() - state.rec.t0) / 1000 : tc; }
   lastGraph = { ts, span, W };
-  // 自動トリガー閾値（赤破線）
-  const ty = chY('G', S.trigThr, H); x.strokeStyle = '#d62020'; x.setLineDash([4, 4]); x.lineWidth = 1.5; x.beginPath(); x.moveTo(0, ty); x.lineTo(W, ty); x.stroke(); x.setLineDash([]);
-  const order = ['G', 'gx', 'gy', 'gz', 'yaw', 'spd'];
-  for (const cm of cmps) { const i0 = Math.max(0, C.bisect(cm.d.t, ts + cm.off) - 1), i1 = Math.min(cm.d.n - 1, C.bisect(cm.d.t, ts + span + cm.off) + 1); for (const k of order) if (S.gch[k]) series(x, cm.d, k, i0, i1, ts, span, W, H, cm.off, true, k === 'G' ? cm.color : null); }
-  const i0 = Math.max(0, C.bisect(d.t, ts) - 1), i1 = Math.min(d.n - 1, C.bisect(d.t, ts + span) + 1);
-  for (const k of order) if (S.gch[k]) series(x, d, k, i0, i1, ts, span, W, H, 0, false);
+  const HH = 24, list = PANELS.filter(k => S.gch[k]); if (!list.length) list.push('spd');
+  const ph = (H - HH - 2) / list.length;
+  // ヘッダ（日時・経過時間）
+  x.textBaseline = 'middle'; x.font = '500 11px -apple-system,sans-serif'; x.fillStyle = '#8b9099'; x.fillText(head, 8, HH / 2);
+  x.font = '600 13px -apple-system,sans-serif'; const et = fmtEl(el); x.fillStyle = '#e8eaed'; x.fillText(et, W - 74 - x.measureText(et).width, HH / 2);
+  if (cmps.length) { x.font = '500 10px -apple-system,sans-serif'; let cx = 8 + x.measureText(head).width + 14; cmps.forEach((cm, j) => { x.fillStyle = cm.color; x.fillText(`┄ ${cm.name}`, cx, HH / 2); cx += x.measureText(`┄ ${cm.name}`).width + 10; }); }
+  // 時間の目盛り（縦の点線）
+  const tick = niceCeil(span / 6); x.strokeStyle = '#1d2026'; x.lineWidth = 1; x.setLineDash([2, 3]); x.beginPath();
+  for (let t = Math.ceil(ts / tick) * tick; t < ts + span; t += tick) { const px = Math.round((t - ts) / span * W) + .5; x.moveTo(px, HH); x.lineTo(px, H); } x.stroke(); x.setLineDash([]);
+  const i0 = Math.max(0, C.bisect(d.t, ts) - 1), i1 = Math.min(d.n - 1, C.bisect(d.t, ts + span) + 1), ic = Math.max(0, Math.min(d.n - 1, C.bisect(d.t, tc)));
+  list.forEach((k, j) => {
+    const y0 = HH + j * ph, top = y0 + 16, bot = y0 + ph - 5, signed = k !== 'spd' && k !== 'G';
+    const R = pRange(k, d, isPlay, p), yOf = signed ? v => (top + bot) / 2 - Math.max(-1.05, Math.min(1.05, v / R)) * (bot - top) / 2 : v => bot - Math.max(0, Math.min(1.05, v / R)) * (bot - top);
+    x.strokeStyle = '#23262c'; x.lineWidth = 1; x.beginPath(); x.moveTo(0, Math.round(y0) + .5); x.lineTo(W, Math.round(y0) + .5); x.stroke();
+    if (signed) { x.strokeStyle = '#353941'; x.setLineDash([3, 3]); x.beginPath(); x.moveTo(0, Math.round(yOf(0)) + .5); x.lineTo(W, Math.round(yOf(0)) + .5); x.stroke(); x.setLineDash([]); }
+    // 項目名と目盛り
+    x.font = '600 10px -apple-system,sans-serif'; x.textBaseline = 'top'; if ('letterSpacing' in x) x.letterSpacing = '1px';
+    x.fillStyle = colOf(k); x.fillText(PNAME(k), 8, y0 + 4); let lx = 8 + x.measureText(PNAME(k)).width + 10;
+    if (k === 'yaw') { x.fillStyle = '#8b9099'; x.fillText('理論 ay·g/V', lx, y0 + 4); }
+    if ('letterSpacing' in x) x.letterSpacing = '0px';
+    x.fillStyle = '#5d626b'; x.font = '500 10px -apple-system,sans-serif'; const rt = (signed ? '±' : '') + (R >= 10 ? Math.round(R) : +R.toFixed(2)); x.fillText(rt, W - 6 - x.measureText(rt).width, y0 + 4);
+    // 理論ヨーレート γ = ay·g / V（定常旋回）: 実測との差は横すべり角の変化率 β̇
+    if (k === 'yaw') {
+      const dd = { t: d.t, n: d.n, v: d.v, ay: d.ay, ax: d.ax, az: d.az, G: d.G, yaw: { length: d.n } };
+      const th = new Proxy({}, { get: (_, i) => { const v = d.v[i]; return v > 3 ? d.ay[i] * G0 / v : NaN; } });
+      dd.yaw = th; pline(x, dd, 'yaw', i0, i1, ts, span, W, yOf, 0, { color: '#8b9099', w: 1.2, dash: [4, 3], a: 0.9 });
+    }
+    for (const cm of cmps) { const a0 = Math.max(0, C.bisect(cm.d.t, ts + cm.off) - 1), a1 = Math.min(cm.d.n - 1, C.bisect(cm.d.t, ts + span + cm.off) + 1); pline(x, cm.d, k, a0, a1, ts, span, W, yOf, cm.off, { color: cm.color === '#ffffff' ? colOf(k) : cm.color, w: 1.3, dash: [5, 4], a: 0.75 }); }
+    pline(x, d, k, i0, i1, ts, span, W, yOf, 0, { color: colOf(k), w: 1.7 });
+    // カーソル位置の点
+    const cv = chVal(d, k, ic); if (isFinite(cv)) { x.fillStyle = colOf(k); x.beginPath(); x.arc(cursor, yOf(cv), 3, 0, 7); x.fill(); }
+  });
   // マーカー
-  x.font = '600 11px -apple-system,sans-serif'; x.textBaseline = 'top';
-  for (const m of marks) { const px = (m.t - ts) / span * W; if (px < 0 || px > W) continue; x.strokeStyle = '#fff'; x.setLineDash([2, 3]); x.beginPath(); x.moveTo(px, 20); x.lineTo(px, H); x.stroke(); x.setLineDash([]); x.fillStyle = '#ffe27a'; x.fillText(m.label, px + 3, 22); }
-  // カーソル
-  x.strokeStyle = '#c81414'; x.lineWidth = 3; x.beginPath(); x.moveTo(cursor, 0); x.lineTo(cursor, H); x.stroke();
-  // ヘッダ
-  const hy = hudTop('g'); x.translate(0, hy);
-  x.textBaseline = 'top'; x.font = `700 ${Math.max(13, Math.min(19, W / 26))}px "Arial Rounded MT Bold","Helvetica Neue",sans-serif`;
-  const hf = x.font, et = fmtEl(el); x.font = `700 ${Math.max(16, Math.min(24, W / 20))}px "Arial Rounded MT Bold","Helvetica Neue",sans-serif`; const ew = x.measureText(et).width; x.font = hf;
-  let hd = head; while (hd.length > 8 && x.measureText(hd).width > W - ew - 20) hd = hd.slice(0, -2); if (hd !== head) hd += '…';
-  x.fillStyle = '#5cf05c'; x.fillText(hd, 5, 14); x.font = `700 ${Math.max(16, Math.min(24, W / 20))}px "Arial Rounded MT Bold","Helvetica Neue",sans-serif`;
-  x.lineWidth = 3; x.strokeStyle = '#000'; x.strokeText(et, W - ew - 6, 12); x.fillStyle = '#fff'; x.fillText(et, W - ew - 6, 12);
-  if (cmps.length) { x.font = '600 11px -apple-system,sans-serif'; cmps.forEach((cm, j) => { x.fillStyle = cm.color; x.fillText(`┄ 比較${j + 1}: ${cm.name}  (${cm.off >= 0 ? '+' : ''}${f2(cm.off)}s)`, 6, 40 + j * 14); }); }
+  x.font = '600 10px -apple-system,sans-serif'; x.textBaseline = 'top';
+  for (const m of marks) { const px = (m.t - ts) / span * W; if (px < 0 || px > W) continue; x.strokeStyle = 'rgba(255,255,255,.35)'; x.setLineDash([2, 3]); x.beginPath(); x.moveTo(px, HH); x.lineTo(px, H); x.stroke(); x.setLineDash([]); x.fillStyle = '#ffe27a'; x.fillText(m.label, px + 3, HH + 2); }
+  // カーソル（赤）
+  x.strokeStyle = '#e5484d'; x.lineWidth = 1.6; x.beginPath(); x.moveTo(Math.round(cursor) + .5, HH); x.lineTo(Math.round(cursor) + .5, H); x.stroke();
 }
 // 再生時のドラッグでシーク（全体表示=指の位置へ / 拡大表示=波形を左右に送る）・ダブルタップで表示幅切替
 {
@@ -626,10 +674,8 @@ $('peakBtn').onclick = () => { if (state.phase === 'play') return toast('再生�
 
 // ================= HUD・ループ =================
 function hud(v) {
-  const set = (id, val, u) => { $(id).innerHTML = `${f2(val)}<small>${u}</small>`; };
-  set('vG', v.G, 'G'); set('vX', v.ax, 'G'); set('vY', v.ay, 'G'); set('vZ', v.az, 'G'); set('vW', v.yaw, 'rad/s');
-  $('rowZ').classList.toggle('hidden', !S.showGz);
-  $('spd').innerHTML = `${f2(v.v * 3.6, 1)}<small>km/h</small>`;
+  const set = (id, txt) => { const e = $(id); if (e.textContent !== txt) e.textContent = txt; };
+  set('vG', f2(v.G)); set('vX', f2(v.ax)); set('vY', f2(v.ay)); set('vZ', f2(v.az)); set('vW', S.yawUnit === 'rad' ? f2(v.yaw) : f2(v.yaw * 180 / Math.PI, 1)); set('spd', f2(v.v * 3.6, 1));
   const ch = $('chip'), R = state.rec;
   if (state.phase === 'play') { ch.textContent = state.play.playing ? `▶ ×${S.playRate}` : 'PLAY'; ch.className = ''; }
   else if (R && !R.paused) { ch.textContent = `● REC ${fmtEl((nowAbs() - R.t0) / 1000).slice(0, 5)}`; ch.className = 'rec'; }
@@ -808,6 +854,7 @@ function bindSettings(B, after) {
 function applySettings(k) {
   if (['mode', 'bfc', 'filter', 'fc', 'zeroPhase', 'flipX', 'flipY', 'flipYaw'].includes(k)) { newProc(); if (state.play) reprocessPlay(); }
   if (k === 'maxG') dialCache = null;
+  if (['fc', 'filter', 'mode', 'zeroPhase'].includes(k) && state.play) state.play.rng = null;
   if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg'].includes(k)) drawPlayTrack(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg());
   if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
   if (k === 'markersOn') updMarkBtn(); if (k === 'wakeLock') reqWake();
@@ -826,7 +873,7 @@ function optSheet() {
     ${row('Gボールの最大G（外周）', num('maxG', 0.05, 0.1, 3), '目盛りは最大値の50/75/100%')}
     ${row('玉の軌跡の長さ（残像の数）', num('trailLen', 1, 0, 40))}
     ${row('ピーク外周（摩擦円の最大値）を表示', chk('showPeak'))}
-    ${row('上下G（Gz）を表示', chk('showGz'))}
+    <div class="btns"><button class="btn g" id="hvOpen">上のバーに表示する項目を選ぶ</button></div>
     ${row('波形のG最大（0=自動: ボール最大×1.5）', num('gGraphMax', 0.05, 0, 3))}
     ${row('波形の速度最大 km/h', num('spdMax', 10, 20, 400))}
     ${row('波形のヨーレート最大 rad/s', num('yawMax', 0.1, 0.1, 5))}
@@ -883,6 +930,7 @@ function optSheet() {
     B.querySelectorAll('[data-col]').forEach(el => el.oninput = () => { S.col[el.dataset.col] = el.value; saveS(); applyColors(); });
     B.querySelectorAll('[data-paint]').forEach(b => b.onclick = () => { S.carColor = b.dataset.paint; saveS(); applySettings('carColor'); optSheet(); });
     B.querySelectorAll('[data-rim]').forEach(b => b.onclick = () => { S.rimColor = b.dataset.rim; saveS(); applySettings('rimColor'); optSheet(); });
+    $('hvOpen').onclick = () => hvSheet();
     $('colR').onclick = () => { S.col = Object.assign({}, DEF.col); saveS(); applyColors(); optSheet(); };
     $('carF').onchange = e => { const f = e.target.files[0]; if (!f) return; const img = new Image(); img.onload = () => { const k = Math.min(1, 160 / Math.max(img.width, img.height)), cv = document.createElement('canvas'); cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k); cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); const u = cv.toDataURL('image/png'); try { localStorage.setItem('gtrack.carimg', u); } catch (er) { return toast('画像を保存できませんでした'); } if (mapOK) GMap.setCarLook(S.carColor, u); toast('車の画像を変更しました'); optSheet(); }; img.src = URL.createObjectURL(f); };
     if ($('carX')) $('carX').onclick = () => { try { localStorage.removeItem('gtrack.carimg'); } catch (e) { } if (mapOK) GMap.setCarLook(S.carColor, ''); optSheet(); };
@@ -907,11 +955,13 @@ function modeSheet() {
 }
 function graphSheet() {
   const c = k => `<input type="checkbox" data-ch="${k}" ${S.gch[k] ? 'checked' : ''}>`;
-  openSheet('波形の設定 (GRAPH)', `<div class="grp"><h3>表示するチャンネル</h3>${Object.entries(CH).map(([k, v]) => row(`<span style="display:inline-block;width:14px;height:14px;border-radius:3px;background:${colOf(k)};vertical-align:-2px;margin-right:6px"></span>${v[1]}`, c(k))).join('')}</div>
-  <div class="grp"><h3>時間軸</h3>${row('表示幅（計測中）', sel('span', [[10, '10秒'], [30, '30秒'], [60, '60秒'], [120, '120秒']]))}${row('表示幅（再生時）', sel('playSpan', [[0, '全体（カーソルが動く）'], [10, '10秒'], [30, '30秒'], [60, '60秒'], [120, '120秒']]), '波形をダブルタップでも切り替え')}${row('再生速度', sel('playRate', [[0.25, '×0.25'], [0.5, '×0.5'], [1, '×1'], [2, '×2'], [4, '×4']]))}</div>
-  <div class="muted">G（青塗り）は 0〜最大、Gx/Gy/Gz/ヨーは中央が0。赤い破線は自動記録の開始G。再生中は左右ドラッグで時刻を移動できます。</div>`, B => {
+  openSheet('波形の設定 (GRAPH)', `<div class="grp"><h3>表示する段（上から順に並びます）</h3>${PANELS.map(k => row(`<span style="display:inline-block;width:14px;height:14px;border-radius:3px;background:${colOf(k)};vertical-align:-2px;margin-right:6px"></span>${CH[k][1]}`, c(k))).join('')}
+    <div class="muted" style="padding-bottom:8px">ヨーレートの段には、横Gと車速から求めた理論値 γ = ay·g/V（定常旋回の場合）を灰色の点線で重ねます。実測との差は横すべり角の変化率 β̇ に相当します。</div></div>
+  <div class="grp"><h3>なまし（ノイズ低減）</h3>${row('カットオフ周波数 Hz', sel('fc', [[0.5, '0.5（かなり滑らか）'], [1, '1'], [2, '2（標準）'], [3, '3'], [5, '5'], [10, '10（細かい振動も見る）']]), '低いほど滑らか。ただし速い動きやピーク値も丸まります')}${row('フィルタの種類', sel('filter', [['bw2', '2次バターワース（標準）'], ['iir1', '1次'], ['ma', '移動平均'], ['none', 'なし']]))}${row('再生・解析はゼロ位相（遅れ0）', chk('zeroPhase'))}</div>
+  <div class="grp"><h3>時間軸</h3>${row('表示幅（計測中）', sel('span', [[10, '10秒'], [30, '30秒'], [60, '60秒'], [120, '120秒']]))}${row('表示幅（再生時）', sel('playSpan', [[0, '全体（カーソルが動く）'], [10, '10秒'], [30, '30秒'], [60, '60秒'], [120, '120秒']]), '波形をダブルタップでも切り替え')}${row('再生速度', sel('playRate', [[0.25, '×0.25'], [0.5, '×0.5'], [1, '×1'], [2, '×2'], [4, '×4']]))}${row('ヨーレートの単位', sel('yawUnit', [['deg', '°/s'], ['rad', 'rad/s']]))}</div>
+  <div class="muted">再生中は波形を左右にドラッグ（またはタップ）すると、その時刻に移動します。縦軸は、再生中は記録全体の最大値に、計測中は設定値に合わせています。</div>`, B => {
     B.querySelectorAll('[data-ch]').forEach(el => el.onchange = () => { S.gch[el.dataset.ch] = el.checked; saveS(); });
-    bindSettings(B, k => { if (['span', 'playSpan', 'playRate'].includes(k)) { S[k] = +S[k]; saveS(); } });
+    bindSettings(B, k => { if (['span', 'playSpan', 'playRate', 'fc'].includes(k)) { S[k] = +S[k]; saveS(); applySettings(k); } if (k === 'yawUnit') { applyHV(); if (state.play) state.play.rng = null; } });
   });
 }
 function mapSheet() {
