@@ -102,5 +102,8 @@ export async function parse(name, buf, onStage) {
   root.position.sub(new THREE.Vector3(c.x, b.min.y, c.z)); root.updateMatrixWorld(true);
   inner.scale.setScalar(k);
   const pivot = new THREE.Group(); pivot.add(inner);
-  return { obj: pivot, info: { name, file: pick.name, tris: Math.round(tris), tex: texs.size, len: L * k, mats: Object.entries(mats).sort((a, b) => b[1] - a[1]) } };
+  // 塗り替えの候補: 模様（テクスチャ）がなく、不透明で、黒っぽくない単色の部品
+  const look = {};
+  root.traverse(o => { if (o.isMesh) [].concat(o.material).forEach(m => { const k = m.name || '(名前なし)'; if (!look[k]) { const c = m.color || new THREE.Color(0, 0, 0); look[k] = { cand: !m.map && !m.transparent && (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) > 0.01, hex: '#' + c.getHexString() }; } }); });
+  return { obj: pivot, info: { name, file: pick.name, tris: Math.round(tris), tex: texs.size, len: L * k, mats: Object.entries(mats).sort((a, b) => b[1] - a[1]).map(([n, t]) => [n, t, look[n] || { cand: false, hex: '#000000' }]) } };
 }

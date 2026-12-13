@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.10.1';
+const VER = '1.10.2';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -903,6 +903,7 @@ const RIMS = [['#ffffff', '元の色'], ['#5a5e66', 'ガンメタ'], ['#2a2a2c',
 const optOpen = new Set(['items']);
 const colorIn = (attr, v) => `<input type="color" ${attr} value="${esc(v)}" style="width:46px;height:34px;border:0;background:none;padding:0">`;
 const chipBtns = (list, attr, cur) => `<div class="btns">${list.map(([c, l, f], i) => `<button class="btn g" ${attr}="${c}" data-i="${i}" style="padding:6px 10px${cur && cur === c ? ';outline:2px solid #6cc6d9' : ''}"><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${f ? `linear-gradient(135deg,${c},#5a8a7a 55%,#8a6a3a)` : c};border:1px solid #999;vertical-align:-2px;margin-right:4px"></span>${l}</button>`).join('')}</div>`;
+let custAll = false;
 const polys = n => n >= 1e4 ? `${(n / 1e4).toFixed(1)}万ポリゴン` : `${n}ポリゴン`;
 // 自分の3Dモデル（端末内のみ）の設定欄
 async function renderCust() {
@@ -914,8 +915,17 @@ async function renderCust() {
   if (info) {
     h += `<div class="muted" style="padding:4px 0">${esc(info.name)}${info.tris ? ` ・ ${polys(info.tris)} ・ テクスチャ ${info.tex}枚 ・ 全長 ${info.len.toFixed(2)}m` : '（保存済み。「ボディ形状」で選ぶと読み込みます）'}</div>
       <div class="btns"><button class="btn g" id="custRot">90°回転</button><button class="btn g" id="custFlip">前後反転</button><button class="btn g" id="custDel">削除</button></div>`;
-    if (info.mats) h += `<div class="muted" style="padding:6px 0 2px">ボディ色にする部品（チェックした部品が「ボディ色」の色になります）</div>` +
-      info.mats.slice(0, 40).map(([n, t]) => `<label class="row" style="justify-content:flex-start;gap:8px"><input type="checkbox" data-cpaint="${esc(n)}"${c.paint.includes(n) ? ' checked' : ''}><span>${esc(n)}</span><span class="note" style="margin-left:auto">${(t / 1e3).toFixed(1)}k</span></label>`).join('');
+    if (info.mats) {
+      // ふだんは元の色のまま。塗り替える時だけ、色を変えられる部品（単色・不透明）の候補を出す
+      const on = c.paint.length > 0 || custAll;
+      h += row('ボディ色で塗り替える', `<input type="checkbox" id="custOn"${on ? ' checked' : ''}>`, on ? '下で選んだ部品が「ボディ色」の色になります' : 'オフ＝モデルの元の色のまま表示');
+      if (on) {
+        const cands = info.mats.filter(m => m[2] && m[2].cand), list = custAll ? info.mats : (cands.length ? cands : info.mats.slice(0, 5));
+        const short = n => n.replace(/^.*[:|]/, '').replace(/_Material\d*$/i, '') || n;
+        h += list.slice(0, custAll ? 40 : 6).map(([n, t, lk]) => `<label class="row" style="justify-content:flex-start;gap:8px"><input type="checkbox" data-cpaint="${esc(n)}"${c.paint.includes(n) ? ' checked' : ''}><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${lk ? lk.hex : '#000'};border:1px solid #999"></span><span>${esc(short(n))}</span><span class="note" style="margin-left:auto">${(t / 1e3).toFixed(1)}k</span></label>`).join('') +
+          `<div class="btns"><button class="btn g" id="custAll">${custAll ? '候補だけ表示' : 'すべての部品を表示'}</button></div>`;
+      }
+    }
   }
   box.innerHTML = h;
   const upd = () => { saveS(); applySettings('cust'); };
@@ -924,7 +934,7 @@ async function renderCust() {
     const STG = { read: 'ファイルを読み込み中', unzip: 'zipを展開中', parse: '3D形状を解析中', tex: 'テクスチャを読み込み中', fit: '向き・大きさを合わせ中', save: '端末に保存中' };
     try {
       const inf = await Car3D.importFile(f, s => toast(`${STG[s] || s}…（${(f.size / 1048576).toFixed(1)}MB）`, 120000));
-      S.cust = { paint: inf.mats.map(m => m[0]).filter(n => /paint|carpaint|body/i.test(n) && !/black|glass|chrome|trim|interior|under/i.test(n)), rot: 0, flip: false };
+      S.cust = { paint: [], rot: 0, flip: false }; custAll = false; // 最初はモデルの元の色のまま
       S.carBody = 'custom'; S.car3d = true; saveS(); applySettings('carBody');
       toast(`読み込みました（${polys(inf.tris)}）`); optSheet('car');
       if (inf.saveError) dlg('表示はできましたが、端末に保存できませんでした。次にアプリを開いた時は、もう一度ファイルを選んでください。', [{ t: 'OK', v: 1 }], `<p class="muted">${esc(inf.saveError)}</p>`);
@@ -934,6 +944,12 @@ async function renderCust() {
   $('custRot').onclick = () => { c.rot = ((c.rot || 0) + 1) % 4; upd(); };
   $('custFlip').onclick = () => { c.flip = !c.flip; upd(); };
   $('custDel').onclick = async () => { await Car3D.removeCustom(); if (S.carBody === 'custom') S.carBody = 'ztune'; S.cust = { paint: [], rot: 0, flip: false }; saveS(); applySettings('carBody'); optSheet('car'); };
+  if ($('custOn')) $('custOn').onchange = e => {
+    if (e.target.checked) { const cd = (info.mats || []).find(m => m[2] && m[2].cand) || (info.mats || [])[0]; c.paint = cd ? [cd[0]] : []; }
+    else { c.paint = []; custAll = false; }
+    upd(); renderCust();
+  };
+  if ($('custAll')) $('custAll').onclick = () => { custAll = !custAll; renderCust(); };
   box.querySelectorAll('[data-cpaint]').forEach(el => el.onchange = () => { const n = el.dataset.cpaint; c.paint = c.paint.filter(x => x !== n); if (el.checked) c.paint.push(n); upd(); });
 }
 
