@@ -1,14 +1,47 @@
 /* G track — 地図上の3D車両（three.js / MapLibre カスタムレイヤー）
  * モデル: car/r34.gltf（BNR34 Z-tune。作者提供のアセットコルサ用データから外側の部品のみ変換）
+ * car/hood_std.json: 純正風ボンネットの近似パッチ（tools/mkhood.py で生成）
  */
 import * as THREE from 'three';
 import { GLTFLoader } from './three/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from './three/jsm/environments/RoomEnvironment.js';
 
 const CAR_LEN = 4.52; // m（モデルの全長）
-const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', iri: false, rim: '#ffffff', size: 'fixed', px: 64, onState: null };
+const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', iri: false, body: 'ztune', rim: '#ffffff', size: 'fixed', px: 64, onState: null };
 const mats = { paint: [], rim: [] };
 const RIM_MATS = ['Rim_Base', 'EXT_rim'];
+// ボディ形状の切替（'ztune' = 元のZ-tune / 'std' = 純正風ボンネット）
+// car/hood_std.json: ダクト部の三角形を隠し、周囲の面から当てはめた滑らかな面をかぶせる近似パッチ
+const body = { parts: [], patch: null };
+function applyBody() {
+  const std = st.body === 'std';
+  body.parts.forEach(b => b.geo.setIndex(std ? b.cut : b.full));
+  if (body.patch) body.patch.visible = std;
+  if (st.map) st.map.triggerRepaint();
+}
+async function loadBodyPatch(model) {
+  try {
+    const d = await (await fetch('./car/hood_std.json')).json();
+    const byName = {}; model.traverse(o => { if (o.isMesh) byName[o.material.name] = o; });
+    for (const [name, tris] of Object.entries(d.hide)) {
+      const o = byName[name]; if (!o) continue;
+      const full = o.geometry.index, src = full.array, drop = new Uint8Array(src.length / 3);
+      tris.forEach(t => drop[t] = 1);
+      const keep = []; for (let t = 0; t < drop.length; t++) if (!drop[t]) keep.push(src[3 * t], src[3 * t + 1], src[3 * t + 2]);
+      body.parts.push({ geo: o.geometry, full, cut: new THREE.BufferAttribute(new Uint32Array(keep), 1) });
+    }
+    const paint = byName[d.mat];
+    if (paint) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(d.pos, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(d.nrm, 3));
+      geo.setIndex(d.idx);
+      body.patch = new THREE.Mesh(geo, paint.material); body.patch.frustumCulled = false;
+      paint.parent.add(body.patch);
+    }
+  } catch (e) { console.warn('hood patch', e); }
+  applyBody();
+}
 
 function applyColors() {
   mats.paint.forEach(m => {
@@ -36,7 +69,7 @@ function load() {
       // 外板に貼り付いた薄い部品（バッジ・ステッカー・シール）は少し手前に描いてちらつきを防ぐ
       if (/badge|sticker|seams|rubber|plate|nismo|logo|text/i.test(n)) { o.material.polygonOffset = true; o.material.polygonOffsetFactor = -1; o.material.polygonOffsetUnits = -4; }
     });
-    applyColors(); st.ready = true; st.loading = false; status('ready');
+    applyColors(); loadBodyPatch(st.model); st.ready = true; st.loading = false; status('ready');
     if (st.map) st.map.triggerRepaint();
   }, ev => { if (ev.lengthComputable) status('loading', Math.round(ev.loaded / ev.total * 100)); }, err => { st.loading = false; status('error', String(err)); });
 }
@@ -104,10 +137,10 @@ const Car3D = {
   enable(on, opts) {
     Object.assign(st, opts || {}); st.enabled = !!on;
     if (on) load();
-    applyColors();
+    applyColors(); applyBody();
   },
   setPose(lat, lon, hdg) { st.lat = lat; st.lng = lon; if (hdg != null && isFinite(hdg)) st.hdg = hdg; if (st.map) st.map.triggerRepaint(); },
-  setOpts(o) { Object.assign(st, o); applyColors(); },
+  setOpts(o) { Object.assign(st, o); applyColors(); applyBody(); },
   isReady: () => st.ready && st.enabled,
   onState(cb) { st.onState = cb; }
 };

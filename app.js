@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.8.0';
+const VER = '1.9.0';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -27,7 +27,7 @@ const DEF = {
   markersOn: false, markerLabels: '段差,異音,振動,その他',
   tiles: 'apple', follow: true, trackColor: 'G', trkGMax: 0, trkProg: true, recMode: 'manual', sv: 3, playSpan: 0,
   mapHeadUp: true, layoutPlay: 'mg', hdgTau: 0.8,
-  carColor: '#0a3d9e', carIri: false, rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
+  carColor: '#0a3d9e', carIri: false, carBody: 'ztune', rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
   col: { G: '#f0a868', gx: '#e6c86e', gy: '#ef6b6b', gz: '#86d0c8', yaw: '#8fd19e', yacc: '#f0964f', spd: '#6cc6d9' },
   vehicle: '', condition: '',
   layout: 'mbg', sizes: {},
@@ -202,7 +202,7 @@ function ensureMap() {
   if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveLL); start3D(); }
 }
 // 3D車両（three.js）。読み込み完了までは2Dアイコンを表示
-const car3dOpts = () => ({ paint: S.carColor, iri: !!S.carIri, rim: S.rimColor, size: S.carSize, px: S.carPx });
+const car3dOpts = () => ({ body: S.carBody, paint: S.carColor, iri: !!S.carIri, rim: S.rimColor, size: S.carSize, px: S.carPx });
 function start3D() {
   if (!window.Car3D) { window.addEventListener('car3d-ready', start3D, { once: true }); return; }
   Car3D.onState((s, p) => {
@@ -876,7 +876,7 @@ function applySettings(k) {
   if (['autoRange', 'yawUnit', 'maxG', 'gzMax', 'yawMaxDeg', 'spdMax'].includes(k) && state.play) state.play.rng = null;
   if (['fc', 'filter', 'mode', 'zeroPhase'].includes(k) && state.play) state.play.rng = null;
   if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg', 'gzMax', 'yawMaxDeg', 'yawUnit'].includes(k)) drawPlayTrack(); if (k === 'showMax') applyHV(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg());
-  if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
+  if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor', 'carBody'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
   if (k === 'markersOn') updMarkBtn(); if (k === 'wakeLock') reqWake();
   if (k === 'invert') toast('センサー符号は次回の0点合わせから反映されます');
 }
@@ -936,6 +936,7 @@ function optSheet(focus) {
       `${row('3Dモデル（R34）で表示', chk('car3d'), '初回は約22MBを読み込みます（2回目以降は端末に保存）')}
       ${row('車の大きさ', sel('carSize', [['fixed', '見やすい大きさ（ズームしても一定）'], ['real', '実寸']]))}
       ${row('見やすい大きさの全長（px）', num('carPx', 4, 24, 200))}
+      ${row('ボディ形状', `<select data-k="carBody">${[['ztune', 'Z-tune（元の形）'], ['std', '純正風（ボンネットのみ近似）']].map(([v, l]) => `<option value="${v}"${S.carBody === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`, '純正風＝Z-tuneのダクト付きボンネットを滑らかな面で埋めた近似。バンパー等はZ-tuneのまま')}
       ${row('ボディ色', colorIn('data-k="carColor"', S.carColor))}${chipBtns(PAINTS, 'data-paint', S.carColor)}
       ${row('ホイール色', colorIn('data-k="rimColor"', S.rimColor), '白＝元の色のまま')}${chipBtns(RIMS, 'data-rim', S.rimColor)}
       ${row('2D表示の時に自分の画像を使う', `<label class="btn g">画像を選ぶ<input type="file" id="carF" accept="image/*" hidden></label>`, '真上から見た画像で、車の前が上向きのもの')}
