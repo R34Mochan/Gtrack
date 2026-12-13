@@ -59,6 +59,9 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 #bar{flex:none;background:var(--bar);color:var(--ink);display:flex;align-items:center;justify-content:space-around;padding:6px 4px calc(6px + var(--sab));min-height:62px}
 #bar button{font-size:16px;padding:10px 6px;min-width:44px;min-height:44px;white-space:nowrap}
 #bar.play button{font-size:15px;padding:10px 3px;min-width:36px}
+/* 計測画面: 記録ボタンを常に画面の真ん中に（左右2つずつを同じ幅の列に置く） */
+#bar:not(.play){display:grid;grid-template-columns:1fr 1fr auto 1fr 1fr;justify-items:center;column-gap:2px}
+#bar:not(.play) button:not(#bigBtn){width:100%;max-width:96px;padding:10px 2px}
 #bar .rec{color:#d6201b;font-weight:700}#bar .on{color:#fff;background:#b07b00;border-radius:8px}
 #bar .recOn{color:#fff;background:#d6201b;border-radius:8px}
 /* スタート画面 */

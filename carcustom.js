@@ -38,12 +38,21 @@ const MODEL_ORDER = ['glb', 'gltf', 'fbx'];
 // ---- 材質を周りの光・映り込みに反応する標準の材質へそろえる ----
 function toStandard(m) {
   if (m.isMeshStandardMaterial) return m;
-  const s = new THREE.MeshStandardMaterial({
+  // Phong の光沢（Shininess = Blinn-Phong の指数 n）→ 粗さ。Beckmann 分布との対応 α = √(2/(n+2))
+  // （Walter et al., "Microfacet Models for Refraction through Rough Surfaces", EGSR 2007）、three.js は α = roughness² なので roughness = √α
+  const n = m.isMeshPhongMaterial ? (m.shininess ?? 30) : 0;
+  const rough = n > 0 ? Math.min(1, Math.max(0.08, Math.sqrt(Math.sqrt(2 / (n + 2))))) : 0.9;
+  const sp = m.specular ? 0.2126 * m.specular.r + 0.7152 * m.specular.g + 0.0722 * m.specular.b : 0;
+  const base = {
     name: m.name, color: m.color ? m.color.clone() : new THREE.Color(1, 1, 1), map: m.map || null, normalMap: m.normalMap || null,
     alphaMap: m.alphaMap || null, emissive: m.emissive ? m.emissive.clone() : new THREE.Color(0, 0, 0), emissiveMap: m.emissiveMap || null,
     transparent: !!m.transparent, opacity: m.opacity ?? 1, side: m.side ?? THREE.FrontSide, vertexColors: !!m.vertexColors,
-    roughness: 0.55, metalness: 0
-  });
+    roughness: rough, metalness: 0
+  };
+  // 白い強い反射＋高い光沢（n≥100）で模様のない材質＝車の塗装とみなし、クリア層（クリアコート）付きにする
+  const s = (sp > 0.5 && n >= 100 && !m.map && !m.transparent)
+    ? new THREE.MeshPhysicalMaterial(Object.assign(base, { roughness: 0.4, clearcoat: 1, clearcoatRoughness: Math.max(0.03, rough * 0.3) }))
+    : new THREE.MeshStandardMaterial(base);
   if (s.map) s.map.colorSpace = THREE.SRGBColorSpace;
   return s;
 }
