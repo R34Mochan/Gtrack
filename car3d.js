@@ -7,7 +7,7 @@ import { GLTFLoader } from './three/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from './three/jsm/environments/RoomEnvironment.js';
 
 const CAR_LEN = 4.52; // m（モデルの全長）
-const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', iri: false, body: 'ztune', rim: '#ffffff', size: 'fixed', px: 64, onState: null };
+const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', iri: false, body: 'ztune', cust: { paint: [], rot: 0, flip: false }, rim: '#ffffff', size: 'fixed', px: 64, onState: null };
 const mats = { paint: [], rim: [] };
 const RIM_MATS = ['Rim_Base', 'EXT_rim'];
 // ボディ形状の切替（'ztune' = 元のZ-tune / 'std' = 純正風ボンネット）
@@ -52,7 +52,41 @@ function applyColors() {
   mats.rim.forEach(m => m.color.set(st.rim));
   if (st.map) st.map.triggerRepaint();
 }
-function status(s, p) { if (s === 'loading' && st.ready) return; if (st.onState) st.onState(s, p); }
+// ---- 自分のモデル（端末内に保存したもの）----
+const cust = { obj: null, info: null, loading: false, paintMats: new Map() };
+let CC = null; // carcustom.js（必要になった時だけ読み込む）
+const ccMod = async () => CC || (CC = await import('./carcustom.js'));
+const active = () => (st.body === 'custom' && cust.obj) ? cust.obj : (st.ready ? st.model : null);
+function applyCustom() {
+  if (!cust.obj) return;
+  const c = st.cust || {}, sel = new Set(c.paint || []);
+  cust.obj.rotation.y = ((c.rot || 0) * 90 + (c.flip ? 180 : 0)) * Math.PI / 180;
+  const paintFor = m => {
+    let p = cust.paintMats.get(m);
+    if (!p) { p = new THREE.MeshPhysicalMaterial({ name: m.name, normalMap: m.normalMap, metalness: 0.35, roughness: 0.38, clearcoat: 1, clearcoatRoughness: 0.08, side: m.side }); cust.paintMats.set(m, p); }
+    p.color.set(st.paint); p.iridescence = st.iri ? 1 : 0; p.iridescenceIOR = 1.6; p.iridescenceThicknessRange = [250, 600];
+    return p;
+  };
+  cust.obj.traverse(o => {
+    if (!o.isMesh) return;
+    const orig = o.userData.orig || (o.userData.orig = o.material);
+    const f = m => sel.has(m.name || '(名前なし)') ? paintFor(m) : m;
+    o.material = Array.isArray(orig) ? orig.map(f) : f(orig);
+  });
+  if (st.map) st.map.triggerRepaint();
+}
+async function loadCustom() {
+  if (cust.obj || cust.loading) return;
+  cust.loading = true; status('loading', 0);
+  try {
+    const m = await ccMod(), f = await m.readFile();
+    if (!f) throw new Error('自分のモデルがまだ読み込まれていません');
+    const r = await m.parse(f.name, f.buf, p => status('loading', p));
+    cust.obj = r.obj; cust.info = r.info; cust.paintMats = new Map(); applyCustom();
+    cust.loading = false; status('ready');
+  } catch (e) { cust.loading = false; status('error', String(e.message || e)); if (!st.model) load(); }
+}
+function status(s, p) { if (s === 'loading' && st.ready && st.body !== 'custom') return; if (st.onState) st.onState(s, p); }
 
 function load() {
   if (st.loading || st.model) return; st.loading = true; status('loading', 0);
@@ -95,14 +129,15 @@ const layer = {
     this.holder = new THREE.Group(); this.holder.matrixAutoUpdate = false; this.scene.add(this.holder);
   },
   render(gl, args) {
-    if (!st.enabled || !st.ready) return;
-    if (st.model.parent !== this.holder) this.holder.add(st.model);
+    const model = active();
+    if (!st.enabled || !model) return;
+    if (model.parent !== this.holder) { [...this.holder.children].forEach(c => this.holder.remove(c)); this.holder.add(model); }
     const mc = maplibregl.MercatorCoordinate.fromLngLat([st.lng, st.lat], 0);
     const mpu = mc.meterInMercatorCoordinateUnits();
     let k = 1;
     if (st.size === 'fixed') { // 画面上の全長が約 st.px ピクセルになるよう拡大（実寸より小さくはしない）
       const mpp = 40075016.686 * Math.cos(st.lat * Math.PI / 180) / (512 * Math.pow(2, this.map.getZoom()));
-      k = Math.max(1, st.px * mpp / CAR_LEN);
+      k = Math.max(1, st.px * mpp / (model === cust.obj ? cust.info.len : CAR_LEN));
     }
     const s = mpu * k;
     // 描画用の「世界座標」= メルカトルの y を反転（x東・y北・z上の右手系）。モデル: Y上・Z前・X左
@@ -136,12 +171,25 @@ const Car3D = {
   attach(map) { st.map = map; if (!map.getLayer('car3d')) { try { map.addLayer(layer); } catch (e) { status('error', String(e)); } } },
   enable(on, opts) {
     Object.assign(st, opts || {}); st.enabled = !!on;
-    if (on) load();
-    applyColors(); applyBody();
+    if (on) { if (st.body === 'custom') loadCustom(); else load(); }
+    applyColors(); applyBody(); applyCustom();
   },
   setPose(lat, lon, hdg) { st.lat = lat; st.lng = lon; if (hdg != null && isFinite(hdg)) st.hdg = hdg; if (st.map) st.map.triggerRepaint(); },
-  setOpts(o) { Object.assign(st, o); applyColors(); applyBody(); },
-  isReady: () => st.ready && st.enabled,
+  setOpts(o) { Object.assign(st, o); if (st.enabled) { if (st.body === 'custom') loadCustom(); else load(); } applyColors(); applyBody(); applyCustom(); },
+  // 自分のモデル: ファイルを読み込み（読めることを確かめてから端末に保存）
+  async importFile(file) {
+    const m = await ccMod(), buf = await file.arrayBuffer();
+    const r = await m.parse(file.name, buf);
+    await m.saveFile(file.name, buf);
+    cust.obj = r.obj; cust.info = r.info; cust.paintMats = new Map(); applyCustom(); status('ready');
+    return r.info;
+  },
+  async customInfo() {
+    if (cust.info) return cust.info;
+    try { const f = await (await ccMod()).readFile(); return f ? { name: f.name, pending: true } : null; } catch (e) { return null; }
+  },
+  async removeCustom() { await (await ccMod()).deleteFile(); cust.obj = null; cust.info = null; if (st.map) st.map.triggerRepaint(); },
+  isReady: () => st.enabled && !!active(),
   onState(cb) { st.onState = cb; }
 };
 window.Car3D = Car3D;

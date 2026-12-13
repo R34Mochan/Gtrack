@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.9.0';
+const VER = '1.10.0';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -27,7 +27,7 @@ const DEF = {
   markersOn: false, markerLabels: '段差,異音,振動,その他',
   tiles: 'apple', follow: true, trackColor: 'G', trkGMax: 0, trkProg: true, recMode: 'manual', sv: 3, playSpan: 0,
   mapHeadUp: true, layoutPlay: 'mg', hdgTau: 0.8,
-  carColor: '#0a3d9e', carIri: false, carBody: 'ztune', rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
+  carColor: '#0a3d9e', carIri: false, carBody: 'ztune', cust: { paint: [], rot: 0, flip: false }, rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
   col: { G: '#f0a868', gx: '#e6c86e', gy: '#ef6b6b', gz: '#86d0c8', yaw: '#8fd19e', yacc: '#f0964f', spd: '#6cc6d9' },
   vehicle: '', condition: '',
   layout: 'mbg', sizes: {},
@@ -202,7 +202,7 @@ function ensureMap() {
   if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveLL); start3D(); }
 }
 // 3D車両（three.js）。読み込み完了までは2Dアイコンを表示
-const car3dOpts = () => ({ body: S.carBody, paint: S.carColor, iri: !!S.carIri, rim: S.rimColor, size: S.carSize, px: S.carPx });
+const car3dOpts = () => ({ body: S.carBody, cust: S.cust, paint: S.carColor, iri: !!S.carIri, rim: S.rimColor, size: S.carSize, px: S.carPx });
 function start3D() {
   if (!window.Car3D) { window.addEventListener('car3d-ready', start3D, { once: true }); return; }
   Car3D.onState((s, p) => {
@@ -876,7 +876,7 @@ function applySettings(k) {
   if (['autoRange', 'yawUnit', 'maxG', 'gzMax', 'yawMaxDeg', 'spdMax'].includes(k) && state.play) state.play.rng = null;
   if (['fc', 'filter', 'mode', 'zeroPhase'].includes(k) && state.play) state.play.rng = null;
   if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg', 'gzMax', 'yawMaxDeg', 'yawUnit'].includes(k)) drawPlayTrack(); if (k === 'showMax') applyHV(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg());
-  if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor', 'carBody'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
+  if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor', 'carBody', 'cust'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
   if (k === 'markersOn') updMarkBtn(); if (k === 'wakeLock') reqWake();
   if (k === 'invert') toast('センサー符号は次回の0点合わせから反映されます');
 }
@@ -893,6 +893,39 @@ const RIMS = [['#ffffff', '元の色'], ['#5a5e66', 'ガンメタ'], ['#2a2a2c',
 const optOpen = new Set(['items']);
 const colorIn = (attr, v) => `<input type="color" ${attr} value="${esc(v)}" style="width:46px;height:34px;border:0;background:none;padding:0">`;
 const chipBtns = (list, attr, cur) => `<div class="btns">${list.map(([c, l, f], i) => `<button class="btn g" ${attr}="${c}" data-i="${i}" style="padding:6px 10px${cur && cur === c ? ';outline:2px solid #6cc6d9' : ''}"><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${f ? `linear-gradient(135deg,${c},#5a8a7a 55%,#8a6a3a)` : c};border:1px solid #999;vertical-align:-2px;margin-right:4px"></span>${l}</button>`).join('')}</div>`;
+const polys = n => n >= 1e4 ? `${(n / 1e4).toFixed(1)}万ポリゴン` : `${n}ポリゴン`;
+// 自分の3Dモデル（端末内のみ）の設定欄
+async function renderCust() {
+  const box = $('custBox'); if (!box) return;
+  if (!window.Car3D) { box.innerHTML = ''; return; }
+  const info = await Car3D.customInfo(), c = S.cust, esc = t => String(t).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  const pick = `<label class="btn g">${info ? '別のファイル' : 'ファイルを選ぶ'}<input type="file" id="custF" hidden></label>`;
+  let h = row('自分のモデル', pick, '.zip（FBX＋テクスチャ、解凍不要）/ .fbx / .glb / .gltf。この端末の中だけに保存し、外部へは送信しません');
+  if (info) {
+    h += `<div class="muted" style="padding:4px 0">${esc(info.name)}${info.tris ? ` ・ ${polys(info.tris)} ・ テクスチャ ${info.tex}枚 ・ 全長 ${info.len.toFixed(2)}m` : '（保存済み。「ボディ形状」で選ぶと読み込みます）'}</div>
+      <div class="btns"><button class="btn g" id="custRot">90°回転</button><button class="btn g" id="custFlip">前後反転</button><button class="btn g" id="custDel">削除</button></div>`;
+    if (info.mats) h += `<div class="muted" style="padding:6px 0 2px">ボディ色にする部品（チェックした部品が「ボディ色」の色になります）</div>` +
+      info.mats.slice(0, 40).map(([n, t]) => `<label class="row" style="justify-content:flex-start;gap:8px"><input type="checkbox" data-cpaint="${esc(n)}"${c.paint.includes(n) ? ' checked' : ''}><span>${esc(n)}</span><span class="note" style="margin-left:auto">${(t / 1e3).toFixed(1)}k</span></label>`).join('');
+  }
+  box.innerHTML = h;
+  const upd = () => { saveS(); applySettings('cust'); };
+  $('custF').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    toast('モデルを読み込み中…');
+    try {
+      const inf = await Car3D.importFile(f);
+      S.cust = { paint: inf.mats.map(m => m[0]).filter(n => /paint|carpaint|body/i.test(n) && !/black|glass|chrome|trim|interior|under/i.test(n)), rot: 0, flip: false };
+      S.carBody = 'custom'; S.car3d = true; saveS(); applySettings('carBody');
+      toast(`読み込みました（${polys(inf.tris)}）`); optSheet('car');
+    } catch (er) { toast('読み込めませんでした: ' + (er.message || er)); }
+  };
+  if (!info) return;
+  $('custRot').onclick = () => { c.rot = ((c.rot || 0) + 1) % 4; upd(); };
+  $('custFlip').onclick = () => { c.flip = !c.flip; upd(); };
+  $('custDel').onclick = async () => { await Car3D.removeCustom(); if (S.carBody === 'custom') S.carBody = 'ztune'; S.cust = { paint: [], rot: 0, flip: false }; saveS(); applySettings('carBody'); optSheet('car'); };
+  box.querySelectorAll('[data-cpaint]').forEach(el => el.onchange = () => { const n = el.dataset.cpaint; c.paint = c.paint.filter(x => x !== n); if (el.checked) c.paint.push(n); upd(); });
+}
+
 function optSheet(focus) {
   if (focus) optOpen.add(focus);
   const c = state.calib, ang = c ? C.calibAngles(c) : null;
@@ -932,11 +965,12 @@ function optSheet(focus) {
       ${row('再生位置まで色付け（未走行はグレー）', chk('trkProg'))}
       ${row('自車に追従', chk('follow'))}${row('進行方向を上にする（車は上向きに固定）', chk('mapHeadUp'))}
       ${row('向きの追従の滑らかさ（秒）', num('hdgTau', 0.1, 0.1, 3), '大きいほどゆっくり回る')}`),
-    sec('car', '地図の車', S.car3d ? '3D（R34）' : '2D',
+    sec('car', '地図の車', S.car3d ? (S.carBody === 'custom' ? '3D（自分のモデル）' : '3D（R34）') : '2D',
       `${row('3Dモデル（R34）で表示', chk('car3d'), '初回は約22MBを読み込みます（2回目以降は端末に保存）')}
       ${row('車の大きさ', sel('carSize', [['fixed', '見やすい大きさ（ズームしても一定）'], ['real', '実寸']]))}
       ${row('見やすい大きさの全長（px）', num('carPx', 4, 24, 200))}
-      ${row('ボディ形状', `<select data-k="carBody">${[['ztune', 'Z-tune（元の形）'], ['std', '純正風（ボンネットのみ近似）']].map(([v, l]) => `<option value="${v}"${S.carBody === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`, '純正風＝Z-tuneのダクト付きボンネットを滑らかな面で埋めた近似。バンパー等はZ-tuneのまま')}
+      ${row('ボディ形状', `<select data-k="carBody">${[['ztune', 'Z-tune（元の形）'], ['std', '純正風（ボンネットのみ近似）'], ['custom', '自分のモデル（この端末内）']].map(([v, l]) => `<option value="${v}"${S.carBody === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`, '純正風＝Z-tuneのダクト付きボンネットを滑らかな面で埋めた近似。バンパー等はZ-tuneのまま')}
+      <div id="custBox"></div>
       ${row('ボディ色', colorIn('data-k="carColor"', S.carColor))}${chipBtns(PAINTS, 'data-paint', S.carColor)}
       ${row('ホイール色', colorIn('data-k="rimColor"', S.rimColor), '白＝元の色のまま')}${chipBtns(RIMS, 'data-rim', S.rimColor)}
       ${row('2D表示の時に自分の画像を使う', `<label class="btn g">画像を選ぶ<input type="file" id="carF" accept="image/*" hidden></label>`, '真上から見た画像で、車の前が上向きのもの')}
@@ -974,6 +1008,7 @@ function optSheet(focus) {
     B.querySelectorAll('[data-chon]').forEach(el => el.onchange = () => { S.ch[el.dataset.chon] = el.checked; saveS(); applyHV(); });
     B.querySelectorAll('[data-gon]').forEach(el => el.onchange = () => { S.gch[el.dataset.gon] = el.checked; saveS(); });
     B.querySelectorAll('[data-col]').forEach(el => el.oninput = () => { S.col[el.dataset.col] = el.value; saveS(); applyColors(); });
+    renderCust();
     B.querySelectorAll('[data-paint]').forEach(b => b.onclick = () => { S.carColor = b.dataset.paint; S.carIri = !!PAINTS[+b.dataset.i][2]; saveS(); applySettings('carColor'); optSheet(); });
     B.querySelectorAll('[data-rim]').forEach(b => b.onclick = () => { S.rimColor = b.dataset.rim; saveS(); applySettings('rimColor'); optSheet(); });
     $('colR').onclick = () => { S.col = Object.assign({}, DEF.col); saveS(); applyColors(); optSheet(); };
