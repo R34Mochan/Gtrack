@@ -29,7 +29,11 @@ def read(path, load_tex=True):
     if ver > 5: r.i32()
     tex = {}
     ntex = r.i32()
-    if ver > 5: r.i32()  # v6: 未使用の4バイト
+    # v6: 未使用の4バイトがある/ないファイルの両方がある → 直後が画像エントリかで判定
+    def _is_tex(o):
+        typ, L = struct.unpack_from('<ii', b, o)
+        return typ == 1 and 0 < L < 300 and b[o + 8:o + 8 + L].lower().endswith((b'.dds', b'.png', b'.jpg', b'.tga'))
+    if ver > 5 and not _is_tex(r.o): r.i32()
     # 件数が実際とずれているファイルがあるため、各エントリが画像かを確かめながら読む
     while True:
         save = r.o

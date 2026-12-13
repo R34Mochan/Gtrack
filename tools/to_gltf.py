@@ -46,6 +46,10 @@ def dds_decode(d):
 def main(src, out):
     os.makedirs(os.path.join(out, 'tex'), exist_ok=True)
     k = kn5.read(src)
+    # 保護（暗号化）された kn5 は、テクスチャが1×1のダミーで形状もわざと崩した代替データしか読めない。
+    # 暗号化の解除は行わないので、保護前の元データ（未保護の kn5 / FBX 等）を使うこと
+    if k['tex'] and all(len(v) < 200 for v in k['tex'].values()):
+        sys.exit('protected kn5 (placeholder textures / scrambled geometry): use the unprotected original')
     ms = sel34.meshes(k)
     # マテリアルごとに頂点をまとめる（描画回数を減らすため。形状は一切変えない）
     groups = collections.OrderedDict()

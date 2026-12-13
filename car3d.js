@@ -6,11 +6,16 @@ import { GLTFLoader } from './three/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from './three/jsm/environments/RoomEnvironment.js';
 
 const CAR_LEN = 4.52; // m（モデルの全長）
-const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', rim: '#ffffff', size: 'fixed', px: 64, onState: null };
+const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', iri: false, rim: '#ffffff', size: 'fixed', px: 64, onState: null };
 const mats = { paint: [], rim: [] };
+const RIM_MATS = ['Rim_Base', 'EXT_rim'];
 
 function applyColors() {
-  mats.paint.forEach(m => m.color.set(st.paint));
+  mats.paint.forEach(m => {
+    m.color.set(st.paint);
+    // ミッドナイトパープル等：薄膜干渉（iridescence）で見る角度により色味が変わる塗装を近似
+    m.iridescence = st.iri ? 1 : 0; m.iridescenceIOR = 1.6; m.iridescenceThicknessRange = [250, 600];
+  });
   mats.rim.forEach(m => m.color.set(st.rim));
   if (st.map) st.map.triggerRepaint();
 }
@@ -26,7 +31,7 @@ function load() {
       if (!o.isMesh) return;
       const n = o.material.name;
       if (n === 'EXT_CARPAINT') { mats.paint.push(o.material); o.material.metalness = 0.35; o.material.roughness = 0.38; }
-      if (n === 'Rim_Base') mats.rim.push(o.material);
+      if (RIM_MATS.includes(n)) mats.rim.push(o.material);
       o.frustumCulled = false;
       // 外板に貼り付いた薄い部品（バッジ・ステッカー・シール）は少し手前に描いてちらつきを防ぐ
       if (/badge|sticker|seams|rubber|plate|nismo|logo|text/i.test(n)) { o.material.polygonOffset = true; o.material.polygonOffsetFactor = -1; o.material.polygonOffsetUnits = -4; }
