@@ -81,11 +81,14 @@ async function loadCustom() {
   try {
     const m = await ccMod(), f = await m.readFile();
     if (!f) throw new Error('自分のモデルがまだ読み込まれていません');
-    const r = await m.parse(f.name, f.buf, p => status('loading', p));
+    const r = await m.parse(f.name, f.buf, s => { mark('load:' + s); status('loading', { unzip: 10, parse: 30, tex: 70, fit: 90 }[s] || 0); });
+    mark(null);
     cust.obj = r.obj; cust.info = r.info; cust.paintMats = new Map(); applyCustom();
     cust.loading = false; status('ready');
-  } catch (e) { cust.loading = false; status('error', String(e.message || e)); if (!st.model) load(); }
+  } catch (e) { mark(null); cust.loading = false; status('error', String(e.message || e)); if (!st.model) load(); }
 }
+// 読み込み中の段階を記録（iPhoneのメモリ不足で画面ごと落ちた時に、次回起動で分かるように）
+function mark(s) { try { s ? localStorage.setItem('gtrack.custStage', JSON.stringify({ s, t: Date.now() })) : localStorage.removeItem('gtrack.custStage'); } catch (e) { } }
 function status(s, p) { if (s === 'loading' && st.ready && st.body !== 'custom') return; if (st.onState) st.onState(s, p); }
 
 function load() {
@@ -177,10 +180,14 @@ const Car3D = {
   setPose(lat, lon, hdg) { st.lat = lat; st.lng = lon; if (hdg != null && isFinite(hdg)) st.hdg = hdg; if (st.map) st.map.triggerRepaint(); },
   setOpts(o) { Object.assign(st, o); if (st.enabled) { if (st.body === 'custom') loadCustom(); else load(); } applyColors(); applyBody(); applyCustom(); },
   // 自分のモデル: ファイルを読み込み（読めることを確かめてから端末に保存）
-  async importFile(file) {
-    const m = await ccMod(), buf = await file.arrayBuffer();
-    const r = await m.parse(file.name, buf);
-    await m.saveFile(file.name, buf);
+  async importFile(file, onStage) {
+    const say = s => { mark('import:' + s); if (onStage) onStage(s); };
+    say('read'); const m = await ccMod(), buf = await file.arrayBuffer();
+    let r;
+    try { r = await m.parse(file.name, buf, say); } catch (e) { mark(null); throw e; }
+    say('save');
+    try { await m.saveFile(file.name, buf); } catch (e) { r.info.saveError = String(e.message || e.name || e); }
+    mark(null);
     cust.obj = r.obj; cust.info = r.info; cust.paintMats = new Map(); applyCustom(); status('ready');
     return r.info;
   },

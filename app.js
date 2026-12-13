@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.10.0';
+const VER = '1.10.1';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -203,8 +203,18 @@ function ensureMap() {
 }
 // 3D車両（three.js）。読み込み完了までは2Dアイコンを表示
 const car3dOpts = () => ({ body: S.carBody, cust: S.cust, paint: S.carColor, iri: !!S.carIri, rim: S.rimColor, size: S.carSize, px: S.carPx });
+// 前回、自分のモデルの読み込み中にアプリごと止まっていたら知らせる（iPhoneのメモリ不足対策）
+function checkCustCrash() {
+  let m = null; try { m = JSON.parse(localStorage.getItem('gtrack.custStage') || 'null'); localStorage.removeItem('gtrack.custStage'); } catch (e) { }
+  if (!m || !m.s) return;
+  const [kind, s] = m.s.split(':'), STG = { read: 'ファイルの読み込み', unzip: 'zipの展開', parse: '3D形状の解析', tex: 'テクスチャの読み込み', fit: '向き・大きさ合わせ', save: '端末への保存' };
+  let msg = `前回、自分のモデルの「${STG[s] || s}」の途中でアプリが止まりました。iPhoneのメモリが足りなかった可能性があります。`;
+  if (kind === 'load' && S.carBody === 'custom') { S.carBody = 'ztune'; saveS(); msg += ' 繰り返し止まらないよう、ボディ形状をZ-tuneに戻しました。'; }
+  setTimeout(() => dlg(msg, [{ t: 'OK', v: 1 }]), 800);
+}
 function start3D() {
   if (!window.Car3D) { window.addEventListener('car3d-ready', start3D, { once: true }); return; }
+  checkCustCrash();
   Car3D.onState((s, p) => {
     const m = $('car3dMsg');
     if (s === 'loading') { m.textContent = `3D車両を読み込み中… ${p || 0}%`; m.classList.remove('hidden'); }
@@ -911,13 +921,14 @@ async function renderCust() {
   const upd = () => { saveS(); applySettings('cust'); };
   $('custF').onchange = async e => {
     const f = e.target.files[0]; if (!f) return;
-    toast('モデルを読み込み中…');
+    const STG = { read: 'ファイルを読み込み中', unzip: 'zipを展開中', parse: '3D形状を解析中', tex: 'テクスチャを読み込み中', fit: '向き・大きさを合わせ中', save: '端末に保存中' };
     try {
-      const inf = await Car3D.importFile(f);
+      const inf = await Car3D.importFile(f, s => toast(`${STG[s] || s}…（${(f.size / 1048576).toFixed(1)}MB）`, 120000));
       S.cust = { paint: inf.mats.map(m => m[0]).filter(n => /paint|carpaint|body/i.test(n) && !/black|glass|chrome|trim|interior|under/i.test(n)), rot: 0, flip: false };
       S.carBody = 'custom'; S.car3d = true; saveS(); applySettings('carBody');
       toast(`読み込みました（${polys(inf.tris)}）`); optSheet('car');
-    } catch (er) { toast('読み込めませんでした: ' + (er.message || er)); }
+      if (inf.saveError) dlg('表示はできましたが、端末に保存できませんでした。次にアプリを開いた時は、もう一度ファイルを選んでください。', [{ t: 'OK', v: 1 }], `<p class="muted">${esc(inf.saveError)}</p>`);
+    } catch (er) { toast('', 1); dlg('モデルを読み込めませんでした', [{ t: 'OK', v: 1 }], `<p>${esc(String(er && er.message || er))}</p><p class="muted">この画面のスクリーンショットを送ってもらえれば原因を調べます。</p>`); }
   };
   if (!info) return;
   $('custRot').onclick = () => { c.rot = ((c.rot || 0) + 1) % 4; upd(); };

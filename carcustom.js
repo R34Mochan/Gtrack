@@ -49,7 +49,10 @@ function toStandard(m) {
 }
 
 // 元ファイル（ArrayBuffer）→ three.js の物体
-export async function parse(name, buf, onProgress) {
+// onStage(段階名): 'unzip' 展開 / 'parse' 形状の解析 / 'tex' テクスチャ / 'fit' 向き・大きさ合わせ
+export async function parse(name, buf, onStage) {
+  const st = s => { if (onStage) onStage(s); };
+  st('unzip'); await new Promise(r => setTimeout(r, 30));
   const files = []; expand(name, new Uint8Array(buf), files, 0);
   const pick = MODEL_ORDER.map(e => files.filter(f => ext(f.name) === e).sort((a, b) => b.data.length - a.data.length)[0]).find(Boolean);
   if (!pick) throw new Error('3Dモデル（.glb / .gltf / .fbx）が見つかりません');
@@ -63,11 +66,13 @@ export async function parse(name, buf, onProgress) {
   const done = new Promise(ok => { mgr.onLoad = ok; setTimeout(ok, 15000); }); // テクスチャの読み込み待ち（最大15秒）
   const ab = pick.data.buffer.slice(pick.data.byteOffset, pick.data.byteOffset + pick.data.byteLength);
   const e = ext(pick.name);
+  st('parse'); await new Promise(r => setTimeout(r, 30));
   let root;
   if (e === 'fbx') root = new FBXLoader(mgr).parse(ab, '');
   else root = await new Promise((ok, ng) => new GLTFLoader(mgr).parse(e === 'gltf' ? new TextDecoder().decode(pick.data) : ab, '', g => ok(g.scene), ng));
-  if (onProgress) onProgress(80);
+  st('tex');
   if (started) await done;
+  st('fit');
   setTimeout(() => made.forEach(u => URL.revokeObjectURL(u)), 30000);
   // 材質をそろえ、材質ごとのポリゴン数を数える
   const mats = {}, texs = new Set(); let tris = 0;
@@ -80,6 +85,8 @@ export async function parse(name, buf, onProgress) {
       (g.groups.length ? g.groups : [{ materialIndex: 0, count: n * 3 }]).forEach(gr => { const m = o.material[gr.materialIndex]; if (m) mats[m.name || '(名前なし)'] = (mats[m.name || '(名前なし)'] || 0) + gr.count / 3; });
     } else { o.material = toStandard(o.material); const k = o.material.name || '(名前なし)'; mats[k] = (mats[k] || 0) + n; }
   });
+  // 完全に透明（不透明度≒0）で模様もない材質は、ガラスとして薄い色付きにする（書き出し時に透明度が1になっているモデルが多いため）
+  root.traverse(o => { if (o.isMesh) [].concat(o.material).forEach(m => { if (m.transparent && m.opacity < 0.05 && !m.map && !m.alphaMap) { m.opacity = 0.45; m.color.set('#0b1016'); m.roughness = 0.05; m.metalness = 0.2; m.depthWrite = false; } }); });
   root.traverse(o => { if (o.isMesh) [].concat(o.material).forEach(m => { if (m.map && m.map.image) texs.add(m.map.image); }); });
   // 向き・大きさを自動で合わせる: 一番薄い方向を上(Y)、一番長い水平方向を前後(Z)、底を地面、中心を原点
   const inner = new THREE.Group(); inner.add(root);
