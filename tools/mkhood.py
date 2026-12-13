@@ -1,6 +1,7 @@
 # Z-tune のボンネットのダクト部分を、周囲の面から当てはめた滑らかな面で埋める「純正風ボンネット」パッチを作る
 import sys, json, numpy as np
-sys.path.insert(0, '.')
+import os; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# 使い方: python3 tools/mkhood.py car/r34.gltf car/hood_std.json
 import gl
 g, acc = gl.load(sys.argv[1])
 _, P, N, I = gl.mesh(g, acc, 'EXT_CARPAINT')
