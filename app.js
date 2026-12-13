@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.10.2';
+const VER = '1.11.0';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -27,7 +27,7 @@ const DEF = {
   markersOn: false, markerLabels: '段差,異音,振動,その他',
   tiles: 'apple', follow: true, trackColor: 'G', trkGMax: 0, trkProg: true, recMode: 'manual', sv: 3, playSpan: 0,
   mapHeadUp: true, layoutPlay: 'mg', hdgTau: 0.8,
-  carColor: '#0a3d9e', carIri: false, carBody: 'ztune', cust: { paint: [], rot: 0, flip: false }, rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
+  carColor: '#0a3d9e', carIri: false, carBody: 'ztune', cust: { recolor: false, color: '#0a3d9e', iri: false, paint: [], rot: 0, flip: false }, power: 'normal', rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
   col: { G: '#f0a868', gx: '#e6c86e', gy: '#ef6b6b', gz: '#86d0c8', yaw: '#8fd19e', yacc: '#f0964f', spd: '#6cc6d9' },
   vehicle: '', condition: '',
   layout: 'mbg', sizes: {},
@@ -40,6 +40,8 @@ try { const s = JSON.parse(localStorage.getItem('gtrack.settings') || '{}'); S =
   if (!s.sv || s.sv < 6) { const hv = s.hv || {}, gc = s.gch || {}; S.ch = Object.assign({}, DEF.ch); for (const k in S.ch) if (k in hv || k in gc) S.ch[k] = !!(hv[k] || gc[k]); if (s.showGz) S.ch.gz = true; S.trkGMax = 0; S.sv = 6; }
   // v7: 数値バーと波形のチェックを再び別々に（v6で共通だった設定をそのまま両方へ）
   if (!s.sv || s.sv < 7) { S.gch = Object.assign({}, DEF.gch, S.ch || {}); S.sv = 7; }
+  // v8: 純正風を廃止。自分のモデルの色は Z-tune と別設定にし、最初は元の色のまま
+  if (!s.sv || s.sv < 8) { if (S.carBody !== 'custom') S.carBody = 'ztune'; S.cust = Object.assign({}, DEF.cust, S.cust || {}, { recolor: false }); S.sv = 8; }
   S.ch = Object.assign({}, DEF.ch, S.ch); delete S.ch.yacc; S.gch = Object.assign({}, DEF.gch, S.gch); S.col = Object.assign({}, DEF.col, S.col); } catch (e) { }
 const saveS = () => { try { localStorage.setItem('gtrack.settings', JSON.stringify(S)); } catch (e) { } };
 const procSet = () => ({ mode: S.mode, bfc: S.bfc, filter: S.filter, fc: S.fc, zeroPhase: S.zeroPhase, flipX: S.flipX, flipY: S.flipY, flipYaw: S.flipYaw });
@@ -194,11 +196,15 @@ function recStrip() {
 }
 
 // ================= 地図 =================
+// 発熱・電池対策: 画面の更新回数と地図の解像度（eco=省電力 / normal=標準 / high=なめらか）
+const POWER = { eco: { fps: 15, pr: 1.5 }, normal: { fps: 30, pr: 2 }, high: { fps: 60, pr: 3 } };
+const pw = () => POWER[S.power] || POWER.normal;
+function applyPower() { if (mapOK) GMap.setPixelRatio(Math.min(window.devicePixelRatio || 1, pw().pr)); }
 let follow = S.follow, mapOK = false, liveLL = [];
 const carImg = () => { try { return localStorage.getItem('gtrack.carimg') || ''; } catch (e) { return ''; } };
 function ensureMap() {
   if (mapOK) return;
-  mapOK = GMap.init('map', { style: S.tiles, carColor: S.carColor, carImg: carImg(), onClick: ll => seekByMap(ll.lat, ll.lng), onDrag: () => setFollow(false) });
+  mapOK = GMap.init('map', { pixelRatio: Math.min(window.devicePixelRatio || 1, pw().pr), style: S.tiles, carColor: S.carColor, carImg: carImg(), onClick: ll => seekByMap(ll.lat, ll.lng), onDrag: () => setFollow(false) });
   if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveLL); start3D(); }
 }
 // 3D車両（three.js）。読み込み完了までは2Dアイコンを表示
@@ -209,7 +215,7 @@ function checkCustCrash() {
   if (!m || !m.s) return;
   const [kind, s] = m.s.split(':'), STG = { read: 'ファイルの読み込み', unzip: 'zipの展開', parse: '3D形状の解析', tex: 'テクスチャの読み込み', fit: '向き・大きさ合わせ', save: '端末への保存' };
   let msg = `前回、自分のモデルの「${STG[s] || s}」の途中でアプリが止まりました。iPhoneのメモリが足りなかった可能性があります。`;
-  if (kind === 'load' && S.carBody === 'custom') { S.carBody = 'ztune'; saveS(); msg += ' 繰り返し止まらないよう、ボディ形状をZ-tuneに戻しました。'; }
+  if (kind === 'load' && S.carBody === 'custom') { S.carBody = 'ztune'; saveS(); msg += ' 繰り返し止まらないよう、使うモデルをR34 Z-tuneに戻しました。'; }
   setTimeout(() => dlg(msg, [{ t: 'OK', v: 1 }]), 800);
 }
 function start3D() {
@@ -722,9 +728,12 @@ function updMapPlay(force) {
   const q = posAt(p, p.t); if (!q) return; GMap.setBubble(`${(q.dist / 1000).toFixed(2)}km`);
   if (force || now - lastProg > 150) { lastProg = now; GMap.setProgress(p.t, S.trkProg); }
 }
+let lastDraw = 0;
+const mapVisible = () => { const m = $('map'); return !!(m && m.offsetParent && m.clientWidth > 0); };
 function loop(ts) {
   requestAnimationFrame(loop);
   if (state.phase === 'start' || !$('sheet').classList.contains('hidden')) return;
+  if (ts - lastDraw < 1000 / pw().fps - 4) return; lastDraw = ts;
   state.frame++;
   let cur, cmps = [], peak;
   if (state.phase === 'play' && state.play) {
@@ -740,7 +749,7 @@ function loop(ts) {
     cur = state.last; peak = state.peak;
     if (state.frame % 2 === 0) { state.trail.push([cur.ax, cur.ay]); while (state.trail.length > S.trailLen) state.trail.shift(); }
   }
-  drawBall(cur, cmps, peak); drawGraph(); hud(cur); mapTick(ts);
+  drawBall(cur, cmps, peak); drawGraph(); hud(cur); if (mapVisible()) mapTick(ts);
 }
 
 // ================= 再生 =================
@@ -885,7 +894,9 @@ function applySettings(k) {
   if (k === 'yawUnit') applyHV();
   if (['autoRange', 'yawUnit', 'maxG', 'gzMax', 'yawMaxDeg', 'spdMax'].includes(k) && state.play) state.play.rng = null;
   if (['fc', 'filter', 'mode', 'zeroPhase'].includes(k) && state.play) state.play.rng = null;
+  if (k === 'power') applyPower();
   if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg', 'gzMax', 'yawMaxDeg', 'yawUnit'].includes(k)) drawPlayTrack(); if (k === 'showMax') applyHV(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg());
+  if (k === 'carBody' && !$('sheet').classList.contains('hidden')) setTimeout(() => optSheet('car'), 0);
   if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor', 'carBody', 'cust'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
   if (k === 'markersOn') updMarkBtn(); if (k === 'wakeLock') reqWake();
   if (k === 'invert') toast('センサー符号は次回の0点合わせから反映されます');
@@ -905,26 +916,24 @@ const colorIn = (attr, v) => `<input type="color" ${attr} value="${esc(v)}" styl
 const chipBtns = (list, attr, cur) => `<div class="btns">${list.map(([c, l, f], i) => `<button class="btn g" ${attr}="${c}" data-i="${i}" style="padding:6px 10px${cur && cur === c ? ';outline:2px solid #6cc6d9' : ''}"><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${f ? `linear-gradient(135deg,${c},#5a8a7a 55%,#8a6a3a)` : c};border:1px solid #999;vertical-align:-2px;margin-right:4px"></span>${l}</button>`).join('')}</div>`;
 let custAll = false;
 const polys = n => n >= 1e4 ? `${(n / 1e4).toFixed(1)}万ポリゴン` : `${n}ポリゴン`;
-// 自分の3Dモデル（端末内のみ）の設定欄
+const escH = t => String(t).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+// 自分の3Dモデル（端末内のみ）の設定欄。色は Z-tune とは別の設定（S.cust.color）で、最初は元の色のまま
 async function renderCust() {
   const box = $('custBox'); if (!box) return;
-  if (!window.Car3D) { box.innerHTML = ''; return; }
-  const info = await Car3D.customInfo(), c = S.cust, esc = t => String(t).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  if (!window.Car3D) { box.innerHTML = '<div class="muted">3Dの準備中です。少し待ってから開き直してください。</div>'; return; }
+  const info = await Car3D.customInfo(), c = S.cust;
   const pick = `<label class="btn g">${info ? '別のファイル' : 'ファイルを選ぶ'}<input type="file" id="custF" hidden></label>`;
-  let h = row('自分のモデル', pick, '.zip（FBX＋テクスチャ、解凍不要）/ .fbx / .glb / .gltf。この端末の中だけに保存し、外部へは送信しません');
+  let h = row('モデルのファイル', pick, '.zip（FBX＋テクスチャ、解凍不要）/ .fbx / .glb / .gltf。この端末の中だけに保存し、外部へは送信しません');
   if (info) {
-    h += `<div class="muted" style="padding:4px 0">${esc(info.name)}${info.tris ? ` ・ ${polys(info.tris)} ・ テクスチャ ${info.tex}枚 ・ 全長 ${info.len.toFixed(2)}m` : '（保存済み。「ボディ形状」で選ぶと読み込みます）'}</div>
+    h += `<div class="muted" style="padding:4px 0">${escH(info.name)}${info.tris ? ` ・ ${polys(info.tris)} ・ テクスチャ ${info.tex}枚 ・ 全長 ${info.len.toFixed(2)}m` : '（保存済み・読み込み待ち）'}</div>
       <div class="btns"><button class="btn g" id="custRot">90°回転</button><button class="btn g" id="custFlip">前後反転</button><button class="btn g" id="custDel">削除</button></div>`;
-    if (info.mats) {
-      // ふだんは元の色のまま。塗り替える時だけ、色を変えられる部品（単色・不透明）の候補を出す
-      const on = c.paint.length > 0 || custAll;
-      h += row('ボディ色で塗り替える', `<input type="checkbox" id="custOn"${on ? ' checked' : ''}>`, on ? '下で選んだ部品が「ボディ色」の色になります' : 'オフ＝モデルの元の色のまま表示');
-      if (on) {
-        const cands = info.mats.filter(m => m[2] && m[2].cand), list = custAll ? info.mats : (cands.length ? cands : info.mats.slice(0, 5));
-        const short = n => n.replace(/^.*[:|]/, '').replace(/_Material\d*$/i, '') || n;
-        h += list.slice(0, custAll ? 40 : 6).map(([n, t, lk]) => `<label class="row" style="justify-content:flex-start;gap:8px"><input type="checkbox" data-cpaint="${esc(n)}"${c.paint.includes(n) ? ' checked' : ''}><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${lk ? lk.hex : '#000'};border:1px solid #999"></span><span>${esc(short(n))}</span><span class="note" style="margin-left:auto">${(t / 1e3).toFixed(1)}k</span></label>`).join('') +
-          `<div class="btns"><button class="btn g" id="custAll">${custAll ? '候補だけ表示' : 'すべての部品を表示'}</button></div>`;
-      }
+    h += row('色', `<select id="custMode"><option value="0"${c.recolor ? '' : ' selected'}>元の色のまま</option><option value="1"${c.recolor ? ' selected' : ''}>ボディ色を変える</option></select>`);
+    if (c.recolor && info.mats) {
+      h += row('ボディ色', colorIn('id="custCol"', c.color)) + chipBtns(PAINTS, 'data-cpreset', c.color);
+      const cands = info.mats.filter(m => m[2] && m[2].cand), list = custAll ? info.mats : (cands.length ? cands : info.mats.slice(0, 5));
+      const short = n => n.replace(/^.*[:|]/, '').replace(/_Material\d*$/i, '') || n;
+      h += `<div class="muted" style="padding:8px 0 2px">塗る部品</div>` + list.slice(0, custAll ? 40 : 6).map(([n, t, lk]) => `<label class="row" style="justify-content:flex-start;gap:8px"><input type="checkbox" data-cpaint="${escH(n)}"${c.paint.includes(n) ? ' checked' : ''}><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:${lk ? lk.hex : '#000'};border:1px solid #999"></span><span>${escH(short(n))}</span><span class="note" style="margin-left:auto">${(t / 1e3).toFixed(1)}k</span></label>`).join('') +
+        `<div class="btns"><button class="btn g" id="custAll">${custAll ? '候補だけ表示' : 'すべての部品を表示'}</button></div>`;
     }
   }
   box.innerHTML = h;
@@ -933,22 +942,25 @@ async function renderCust() {
     const f = e.target.files[0]; if (!f) return;
     const STG = { read: 'ファイルを読み込み中', unzip: 'zipを展開中', parse: '3D形状を解析中', tex: 'テクスチャを読み込み中', fit: '向き・大きさを合わせ中', save: '端末に保存中' };
     try {
-      const inf = await Car3D.importFile(f, s => toast(`${STG[s] || s}…（${(f.size / 1048576).toFixed(1)}MB）`, 120000));
-      S.cust = { paint: [], rot: 0, flip: false }; custAll = false; // 最初はモデルの元の色のまま
+      const inf = await Car3D.importFile(f, st => toast(`${STG[st] || st}…（${(f.size / 1048576).toFixed(1)}MB）`, 120000));
+      S.cust = Object.assign({}, DEF.cust, { color: S.cust.color, iri: S.cust.iri }); custAll = false; // 最初は元の色のまま
       S.carBody = 'custom'; S.car3d = true; saveS(); applySettings('carBody');
       toast(`読み込みました（${polys(inf.tris)}）`); optSheet('car');
-      if (inf.saveError) dlg('表示はできましたが、端末に保存できませんでした。次にアプリを開いた時は、もう一度ファイルを選んでください。', [{ t: 'OK', v: 1 }], `<p class="muted">${esc(inf.saveError)}</p>`);
-    } catch (er) { toast('', 1); dlg('モデルを読み込めませんでした', [{ t: 'OK', v: 1 }], `<p>${esc(String(er && er.message || er))}</p><p class="muted">この画面のスクリーンショットを送ってもらえれば原因を調べます。</p>`); }
+      if (inf.saveError) dlg('表示はできましたが、端末に保存できませんでした。次にアプリを開いた時は、もう一度ファイルを選んでください。', [{ t: 'OK', v: 1 }], `<p class="muted">${escH(inf.saveError)}</p>`);
+    } catch (er) { toast('', 1); dlg('モデルを読み込めませんでした', [{ t: 'OK', v: 1 }], `<p>${escH(String(er && er.message || er))}</p><p class="muted">この画面のスクリーンショットを送ってもらえれば原因を調べます。</p>`); }
   };
   if (!info) return;
   $('custRot').onclick = () => { c.rot = ((c.rot || 0) + 1) % 4; upd(); };
   $('custFlip').onclick = () => { c.flip = !c.flip; upd(); };
-  $('custDel').onclick = async () => { await Car3D.removeCustom(); if (S.carBody === 'custom') S.carBody = 'ztune'; S.cust = { paint: [], rot: 0, flip: false }; saveS(); applySettings('carBody'); optSheet('car'); };
-  if ($('custOn')) $('custOn').onchange = e => {
-    if (e.target.checked) { const cd = (info.mats || []).find(m => m[2] && m[2].cand) || (info.mats || [])[0]; c.paint = cd ? [cd[0]] : []; }
-    else { c.paint = []; custAll = false; }
+  $('custDel').onclick = async () => { await Car3D.removeCustom(); S.carBody = 'ztune'; S.cust = Object.assign({}, DEF.cust); saveS(); applySettings('carBody'); optSheet('car'); };
+  $('custMode').onchange = e => {
+    c.recolor = e.target.value === '1';
+    if (c.recolor && !c.paint.length) { const cd = (info.mats || []).find(m => m[2] && m[2].cand); if (cd) c.paint = [cd[0]]; }
+    if (!c.recolor) custAll = false;
     upd(); renderCust();
   };
+  if ($('custCol')) $('custCol').onchange = e => { c.color = e.target.value; c.iri = false; upd(); renderCust(); };
+  box.querySelectorAll('[data-cpreset]').forEach(b => b.onclick = () => { c.color = b.dataset.cpreset; c.iri = !!PAINTS[+b.dataset.i][2]; upd(); renderCust(); });
   if ($('custAll')) $('custAll').onclick = () => { custAll = !custAll; renderCust(); };
   box.querySelectorAll('[data-cpaint]').forEach(el => el.onchange = () => { const n = el.dataset.cpaint; c.paint = c.paint.filter(x => x !== n); if (el.checked) c.paint.push(n); upd(); });
 }
@@ -992,16 +1004,19 @@ function optSheet(focus) {
       ${row('再生位置まで色付け（未走行はグレー）', chk('trkProg'))}
       ${row('自車に追従', chk('follow'))}${row('進行方向を上にする（車は上向きに固定）', chk('mapHeadUp'))}
       ${row('向きの追従の滑らかさ（秒）', num('hdgTau', 0.1, 0.1, 3), '大きいほどゆっくり回る')}`),
-    sec('car', '地図の車', S.car3d ? (S.carBody === 'custom' ? '3D（自分のモデル）' : '3D（R34）') : '2D',
-      `${row('3Dモデル（R34）で表示', chk('car3d'), '初回は約22MBを読み込みます（2回目以降は端末に保存）')}
+    sec('car', '地図の車', S.car3d ? (S.carBody === 'custom' ? '3D（自分のモデル）' : '3D（R34 Z-tune）') : '2D',
+      `${row('3Dで表示', chk('car3d'))}
       ${row('車の大きさ', sel('carSize', [['fixed', '見やすい大きさ（ズームしても一定）'], ['real', '実寸']]))}
       ${row('見やすい大きさの全長（px）', num('carPx', 4, 24, 200))}
-      ${row('ボディ形状', `<select data-k="carBody">${[['ztune', 'Z-tune（元の形）'], ['std', '純正風（ボンネットのみ近似）'], ['custom', '自分のモデル（この端末内）']].map(([v, l]) => `<option value="${v}"${S.carBody === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`, '純正風＝Z-tuneのダクト付きボンネットを滑らかな面で埋めた近似。バンパー等はZ-tuneのまま')}
-      <div id="custBox"></div>
-      ${row('ボディ色', colorIn('data-k="carColor"', S.carColor))}${chipBtns(PAINTS, 'data-paint', S.carColor)}
-      ${row('ホイール色', colorIn('data-k="rimColor"', S.rimColor), '白＝元の色のまま')}${chipBtns(RIMS, 'data-rim', S.rimColor)}
+      <h3>車のモデル</h3>
+      ${row('使うモデル', sel('carBody', [['ztune', 'R34 Z-tune（標準）'], ['custom', '自分のモデル（この端末内）']]), S.carBody === 'ztune' ? '初回は約22MBを読み込みます（2回目以降は端末に保存）' : '')}
+      ${S.carBody === 'custom' ? '<div id="custBox"></div>' : `${row('ボディ色', colorIn('data-k="carColor"', S.carColor))}${chipBtns(PAINTS, 'data-paint', S.carColor)}
+      ${row('ホイール色', colorIn('data-k="rimColor"', S.rimColor), '白＝元の色のまま')}${chipBtns(RIMS, 'data-rim', S.rimColor)}`}
+      <h3>2D表示</h3>
       ${row('2D表示の時に自分の画像を使う', `<label class="btn g">画像を選ぶ<input type="file" id="carF" accept="image/*" hidden></label>`, '真上から見た画像で、車の前が上向きのもの')}
       ${carImg() ? '<div class="btns"><button class="btn g" id="carX">画像をやめて標準の車に戻す</button></div>' : ''}`),
+    sec('power', '発熱・電池', { eco: '省電力', normal: '標準', high: 'なめらか' }[S.power] || '標準',
+      `${row('画面の動き', sel('power', [['eco', '省電力（1秒に15回・地図の解像度を下げる）'], ['normal', '標準（1秒に30回）'], ['high', 'なめらか（1秒に60回・発熱しやすい）']]), 'スマホが熱くなる時は「省電力」に。記録・計測の精度は変わりません（センサーは別に動いています）')}`),
     sec('rec', '記録', `自動 ${S.trigThr}G で開始`,
       `${row('自動記録: 開始G', num('trigThr', 0.05, 0.05, 2))}${row('自動記録: 停止G', num('trigStop', 0.02, 0.01, 1))}
       ${row('停止Gを下回ってから停止までの秒数', num('trigHold', 1, 1, 60))}${row('開始前のさかのぼり秒数（プリトリガー）', num('trigPre', 1, 0, 30))}

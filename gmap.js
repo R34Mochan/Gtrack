@@ -65,7 +65,7 @@
       if (map) return true;
       if (!root.maplibregl) { document.getElementById(container).innerHTML = '<div style="padding:60px 16px;color:#555;text-align:center">地図ライブラリを読み込めません（オフライン？）<br>Gと波形は使えます。</div>'; return false; }
       try {
-        map = new maplibregl.Map({ container, style: GStyle.get(o.style || 'apple'), center: [139.76, 35.68], zoom: 15, attributionControl: { compact: true }, dragRotate: false, pitchWithRotate: false, maxPitch: 60, fadeDuration: 0, canvasContextAttributes: { antialias: true }, localIdeographFontFamily: "'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif" });
+        map = new maplibregl.Map({ container, style: GStyle.get(o.style || 'apple'), center: [139.76, 35.68], zoom: 15, attributionControl: { compact: true }, dragRotate: false, pitchWithRotate: false, maxPitch: 60, fadeDuration: 0, pixelRatio: o.pixelRatio || undefined, canvasContextAttributes: { antialias: true }, localIdeographFontFamily: "'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif" });
       } catch (e) { document.getElementById(container).innerHTML = '<div style="padding:60px 16px;color:#555;text-align:center">この端末では地図を表示できません（WebGL非対応）</div>'; map = null; return false; }
       map.touchZoomRotate.disableRotation();
       map.on('style.load', () => { ready = true; overlays(); });
@@ -96,7 +96,14 @@
     setBubble(txt) { if (!bubEl) return; if (txt == null) bubEl.classList.add('hidden'); else { bubEl.textContent = txt; bubEl.classList.remove('hidden'); } },
     pan(lat, lon) { if (map) map.jumpTo({ center: [lon, lat] }); },
     // 追従表示: 中心・方位（進行方向アップ時は車を画面の下寄りに置く）
-    view(lat, lon, bearing, padTop) { if (!map) return; const h = map.getContainer().clientHeight; map.jumpTo({ center: [lon, lat], bearing: bearing || 0, padding: { top: Math.round(h * (padTop || 0)), bottom: 0, left: 0, right: 0 } }); },
+    // 地図の描画解像度（発熱対策で端末の最大より下げられる）
+    setPixelRatio(r) { if (map && map.setPixelRatio) map.setPixelRatio(r); },
+    // 前回とほぼ同じ表示なら地図を動かさない（描き直しを減らす）
+    view(lat, lon, bearing, padTop) {
+      if (!map) return; const k = [lat.toFixed(7), lon.toFixed(7), (bearing || 0).toFixed(1), padTop || 0].join();
+      if (k === this._lastView && !map.isMoving()) return; this._lastView = k;
+      const h = map.getContainer().clientHeight; map.jumpTo({ center: [lon, lat], bearing: bearing || 0, padding: { top: Math.round(h * (padTop || 0)), bottom: 0, left: 0, right: 0 } });
+    },
     zoom(z) { if (map) map.jumpTo({ zoom: z }); },
     inView(lat, lon, pad) { if (!map) return true; const p = map.project([lon, lat]), c = map.getContainer(), m = Math.min(c.clientWidth, c.clientHeight) * (pad || 0.12); return p.x > m && p.y > m && p.x < c.clientWidth - m && p.y < c.clientHeight - m; },
     fit(coords) { if (!map || coords.length < 2) return; let a = [180, 90], b = [-180, -90]; for (const [x, y] of coords) { a = [Math.min(a[0], x), Math.min(a[1], y)]; b = [Math.max(b[0], x), Math.max(b[1], y)]; } map.fitBounds([a, b], { padding: 40, duration: 0, maxZoom: 17, bearing: 0 }); },
