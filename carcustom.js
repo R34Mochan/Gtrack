@@ -57,6 +57,66 @@ function toStandard(m) {
   return s;
 }
 
+// ---- タイヤ（回転させる部品）を探す ----
+// 1) 部品名（wheel / tire / tyre / rim など）で探す 2) 見つからなければ、材質名がタイヤっぽい部品を前後左右4つに分ける
+// どちらも「大きさ0.35〜1.2m・横から見てほぼ丸・下端が地面近く」のものだけをタイヤとみなす
+const WHEEL_RE = /wheel|tyre|tire|(^|[^a-z])rims?([^a-z]|$)|whl|reifen|rueda/i;
+const NOT_WHEEL_RE = /caliper|calliper|brake(?!.*disc)|steer|arch|well|cover|susp|fender|spat|house|hub_?cap_?logo|bolt|nut/i;
+function box(o) { return new THREE.Box3().setFromObject(o, true); }
+function wheelLike(b) {
+  const sz = b.getSize(new THREE.Vector3());
+  return sz.y > 0.35 && sz.y < 1.2 && sz.z / sz.y > 0.7 && sz.z / sz.y < 1.4 && b.min.y < 0.2;
+}
+function splitByCorner(mesh) {
+  const g = mesh.geometry; if (g.groups && g.groups.length > 1) return [mesh];
+  const pos = g.attributes.position, idx = g.index ? g.index.array : null, n = idx ? idx.length : pos.count;
+  const parts = [[], [], [], []], v = new THREE.Vector3(), w = mesh.matrixWorld;
+  for (let i = 0; i < n; i += 3) {
+    let cx = 0, cz = 0;
+    for (let j = 0; j < 3; j++) { v.fromBufferAttribute(pos, idx ? idx[i + j] : i + j).applyMatrix4(w); cx += v.x; cz += v.z; }
+    const q = (cx > 0 ? 1 : 0) + (cz > 0 ? 2 : 0);
+    for (let j = 0; j < 3; j++) parts[q].push(idx ? idx[i + j] : i + j);
+  }
+  const out = [];
+  parts.forEach(ix => {
+    if (!ix.length) return;
+    const ng = new THREE.BufferGeometry(); for (const [k, a] of Object.entries(g.attributes)) ng.setAttribute(k, a);
+    ng.setIndex(ix); const m = new THREE.Mesh(ng, mesh.material); m.name = mesh.name;
+    m.position.copy(mesh.position); m.quaternion.copy(mesh.quaternion); m.scale.copy(mesh.scale); m.frustumCulled = false;
+    mesh.parent.add(m); out.push(m);
+  });
+  mesh.parent.remove(mesh); return out;
+}
+function findWheels(outer) {
+  outer.updateMatrixWorld(true);
+  const isW = o => WHEEL_RE.test(o.name || '') && !NOT_WHEEL_RE.test(o.name || '');
+  let cands = [];
+  outer.traverse(o => { if (o !== outer && isW(o)) { let p = o.parent, top = true; while (p && p !== outer) { if (isW(p)) { top = false; break; } p = p.parent; } if (top) cands.push(o); } });
+  cands = cands.filter(o => wheelLike(box(o)));
+  if (cands.length < 2) { // 部品名で見つからない → 材質名で探して四隅に分ける
+    const ms = []; outer.traverse(o => { if (o.isMesh && !Array.isArray(o.material) && WHEEL_RE.test(o.material.name || '') && !NOT_WHEEL_RE.test(o.material.name || '')) ms.push(o); });
+    cands = []; ms.forEach(m => splitByCorner(m).forEach(x => cands.push(x)));
+    outer.updateMatrixWorld(true);
+    // 同じ角の部品をまとめてから判定
+    const byQ = {}; cands.forEach(m => { const c = box(m).getCenter(new THREE.Vector3()); const q = (c.x > 0 ? 1 : 0) + (c.z > 0 ? 2 : 0); (byQ[q] = byQ[q] || []).push(m); });
+    cands = Object.values(byQ).map(list => list);
+  } else cands = cands.map(o => [o]);
+  // 中心が近い（20cm以内）ものは同じタイヤとしてまとめる
+  const groups = [];
+  cands.forEach(list => {
+    const b = new THREE.Box3(); list.forEach(o => b.union(box(o)));
+    const c = b.getCenter(new THREE.Vector3()), gr = groups.find(gq => gq.c.distanceTo(c) < 0.2);
+    if (gr) { gr.list.push(...list); gr.b.union(b); gr.c = gr.b.getCenter(new THREE.Vector3()); } else groups.push({ list: [...list], b, c });
+  });
+  const ok = groups.filter(gq => wheelLike(gq.b));
+  if (ok.length < 2) return [];
+  return ok.map(gq => {
+    const wp = new THREE.Group(); wp.name = 'WHEEL_auto'; wp.position.copy(gq.c); outer.add(wp); wp.updateMatrixWorld(true);
+    gq.list.forEach(o => wp.attach(o));
+    return { o: wp, r: (gq.b.max.y - gq.b.min.y) / 2 };
+  });
+}
+
 // 元ファイル（ArrayBuffer）→ three.js の物体
 // onStage(段階名): 'unzip' 展開 / 'parse' 形状の解析 / 'tex' テクスチャ / 'fit' 向き・大きさ合わせ
 export async function parse(name, buf, onStage) {
@@ -111,8 +171,9 @@ export async function parse(name, buf, onStage) {
   root.position.sub(new THREE.Vector3(c.x, b.min.y, c.z)); root.updateMatrixWorld(true);
   inner.scale.setScalar(k);
   const pivot = new THREE.Group(); pivot.add(inner);
+  const wheels = findWheels(pivot);
   // 塗り替えの候補: 模様（テクスチャ）がなく、不透明で、黒っぽくない単色の部品
   const look = {};
   root.traverse(o => { if (o.isMesh) [].concat(o.material).forEach(m => { const k = m.name || '(名前なし)'; if (!look[k]) { const c = m.color || new THREE.Color(0, 0, 0); look[k] = { cand: !m.map && !m.transparent && (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) > 0.01, hex: '#' + c.getHexString() }; } }); });
-  return { obj: pivot, info: { name, file: pick.name, tris: Math.round(tris), tex: texs.size, len: L * k, mats: Object.entries(mats).sort((a, b) => b[1] - a[1]).map(([n, t]) => [n, t, look[n] || { cand: false, hex: '#000000' }]) } };
+  return { obj: pivot, wheels, info: { name, file: pick.name, tris: Math.round(tris), tex: texs.size, len: L * k, wheels: wheels.length, mats: Object.entries(mats).sort((a, b) => b[1] - a[1]).map(([n, t]) => [n, t, look[n] || { cand: false, hex: '#000000' }]) } };
 }

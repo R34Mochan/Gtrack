@@ -28,9 +28,11 @@
 <rect x="5" y="103" width="54" height="6" rx="2" fill="${d1}"/><rect x="14" y="99" width="3" height="5" fill="${d1}"/><rect x="47" y="99" width="3" height="5" fill="${d1}"/>
 <rect x="10" y="118" width="13" height="3.5" rx="1.5" fill="#ff3a33"/><rect x="41" y="118" width="13" height="3.5" rx="1.5" fill="#ff3a33"/></svg>`;
   }
+  function carScale() { if (!carEl || !map || !carEl.firstElementChild) return; const s = Math.min(3, Math.pow(2, Math.max(0, map.getZoom() - 16) / 2)); carEl.firstElementChild.style.transform = `scale(${s.toFixed(3)})`; }
   function setCarLook(col, img) {
     if (!carEl) return;
     carEl.innerHTML = img ? `<img src="${img}" style="width:34px;height:60px;object-fit:contain;display:block" alt="">` : carSVG(col || '#2d5b9a');
+    carScale();
   }
   function overlays() {
     const add = (id, d) => { if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: d }); };
@@ -67,7 +69,10 @@
       try {
         map = new maplibregl.Map({ container, style: GStyle.get(o.style || 'apple'), center: [139.76, 35.68], zoom: 15, attributionControl: { compact: true }, dragRotate: false, pitchWithRotate: false, maxPitch: 60, fadeDuration: 0, pixelRatio: o.pixelRatio || undefined, canvasContextAttributes: { antialias: true }, localIdeographFontFamily: "'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif" });
       } catch (e) { document.getElementById(container).innerHTML = '<div style="padding:60px 16px;color:#555;text-align:center">この端末では地図を表示できません（WebGL非対応）</div>'; map = null; return false; }
-      map.touchZoomRotate.disableRotation();
+      // 2本指で回転（Googleマップと同じ）。回転・拡大を始めたら自車追従を止める（現在地ボタンで戻る）
+      map.on('rotatestart', e => { if (e.originalEvent && opts.onDrag) opts.onDrag(); });
+      // 2Dの車アイコンも、ズームに合わせて少し大きく（3Dと同じ割合）
+      map.on('zoom', carScale);
       map.on('style.load', () => { ready = true; overlays(); });
       root.addEventListener('car3d-ready', () => { if (ready) root.Car3D.attach(map); });
       map.on('click', e => opts.onClick && opts.onClick(e.lngLat, e.point));

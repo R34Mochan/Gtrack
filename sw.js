@@ -1,5 +1,5 @@
 // G track — オフライン用キャッシュ（アプリ本体は「ネット優先・失敗時キャッシュ」で更新を取り込む）
-const CACHE = 'gtrack-v11';
+const CACHE = 'gtrack-v12';
 const SHELL = ['./', './index.html', './app.js', './core.js', './sim.js', './manifest.webmanifest', './icon-192.png', './icon-512.png',
   './maplibre-gl.js', './maplibre-gl.css', './mapstyle.js', './gmap.js', './car3d.js', './three/three.module.min.js', './three/jsm/loaders/GLTFLoader.js', './three/jsm/utils/BufferGeometryUtils.js', './three/jsm/environments/RoomEnvironment.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).catch(() => {})); self.skipWaiting(); });

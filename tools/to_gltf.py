@@ -52,11 +52,21 @@ def main(src, out):
         sys.exit('protected kn5 (placeholder textures / scrambled geometry): use the unprotected original')
     ms = sel34.meshes(k)
     # マテリアルごとに頂点をまとめる（描画回数を減らすため。形状は一切変えない）
+    # タイヤ（WHEEL_LF/RF/LR/RR の下の部品＝ホイール・タイヤ・ディスク）は回転できるよう車輪ごとに別にする
     groups = collections.OrderedDict()
     for path, n in ms:
         P, N, UV = geom.xform(n, path)
         idx = np.frombuffer(n['idx'], dtype='<u2').astype(np.uint32)
-        groups.setdefault(n['mat'], []).append((P, N, UV, idx))
+        wh = next((a['name'] for a in path if a['name'].upper() in ('WHEEL_LF', 'WHEEL_RF', 'WHEEL_LR', 'WHEEL_RR')), None)
+        groups.setdefault((wh, n['mat']), []).append((P, N, UV, idx))
+    # 車輪の中心（回転軸の位置）: その車輪のタイヤ部品の外形の中心
+    centers = {}
+    for (wh, mi), parts in groups.items():
+        if wh and 'tyre' in k['mats'][mi]['name'].lower():
+            Pa = np.concatenate([p[0] for p in parts]); centers[wh] = ((Pa.min(0) + Pa.max(0)) / 2).astype(np.float32)
+    for (wh, mi), parts in groups.items():
+        if wh and wh not in centers:
+            Pa = np.concatenate([p[0] for p in parts]); centers[wh] = ((Pa.min(0) + Pa.max(0)) / 2).astype(np.float32)
     bin_ = bytearray(); views = []; accs = []; meshes_gl = []; mats_gl = []; tex_gl = []; img_gl = []; samplers = [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}]
     img_index = {}
 
@@ -95,14 +105,22 @@ def main(src, out):
         img_index[key] = len(tex_gl) - 1
         return img_index[key]
 
-    for mi, parts in groups.items():
+    mat_of = {}; wheel_meshes = collections.defaultdict(list)
+    for (wh, mi), parts in groups.items():
         m = k['mats'][mi]; name = m['name']; lname = name.lower(); sh = m['shader']
         P = np.concatenate([p[0] for p in parts]).astype(np.float32)
+        if wh: P = P - centers[wh]
         N = np.concatenate([p[1] for p in parts]).astype(np.float32)
         UV = np.concatenate([p[2] for p in parts]).astype(np.float32)
         off = 0; I = []
         for p in parts: I.append(p[3] + off); off += len(p[0])
         I = np.concatenate(I).astype(np.uint32)
+        if mi in mat_of:
+            prim = {'attributes': {'POSITION': acc(P, 5126, 'VEC3', 34962, True), 'NORMAL': acc(N, 5126, 'VEC3', 34962), 'TEXCOORD_0': acc(UV, 5126, 'VEC2', 34962)},
+                    'indices': acc(I, 5125, 'SCALAR', 34963), 'material': mat_of[mi]}
+            meshes_gl.append({'name': name, 'primitives': [prim]})
+            if wh: wheel_meshes[wh].append(len(meshes_gl) - 1)
+            continue
         glass = any(s in lname for s in ('glass', 'window', 'wind', 'quarter', 'bulb', 'mirror')) or sh == 'ksPerPixelAlpha'
         blend = m['alphaBlend'] == 1 or glass
         mask = m['alphaTested'] == 1 and not blend
@@ -134,12 +152,17 @@ def main(src, out):
                 if nt is not None: mat['normalTexture'] = {'index': nt}
         if blend: mat['alphaMode'] = 'BLEND'; mat['doubleSided'] = True
         if mask: mat['alphaMode'] = 'MASK'; mat['alphaCutoff'] = 0.5; mat['doubleSided'] = True
-        mats_gl.append(mat)
+        mats_gl.append(mat); mat_of[mi] = len(mats_gl) - 1
         prim = {'attributes': {'POSITION': acc(P, 5126, 'VEC3', 34962, True), 'NORMAL': acc(N, 5126, 'VEC3', 34962), 'TEXCOORD_0': acc(UV, 5126, 'VEC2', 34962)},
                 'indices': acc(I, 5125, 'SCALAR', 34963), 'material': len(mats_gl) - 1}
         meshes_gl.append({'name': name, 'primitives': [prim]})
+        if wh: wheel_meshes[wh].append(len(meshes_gl) - 1)
     nodes = [{'name': m['name'], 'mesh': i} for i, m in enumerate(meshes_gl)]
-    nodes.append({'name': 'car', 'children': list(range(len(meshes_gl)))})
+    in_wheel = {i for v in wheel_meshes.values() for i in v}
+    top = [i for i in range(len(meshes_gl)) if i not in in_wheel]
+    for wh, ids in wheel_meshes.items():   # 車輪ノード: 中心に置き、その下に部品（app側でX軸まわりに回す）
+        nodes.append({'name': wh, 'translation': centers[wh].tolist(), 'children': ids}); top.append(len(nodes) - 1)
+    nodes.append({'name': 'car', 'children': top})
     g = {'asset': {'version': '2.0', 'generator': 'G track kn5 converter'}, 'extensionsUsed': ['KHR_materials_clearcoat'],
          'scene': 0, 'scenes': [{'nodes': [len(nodes) - 1]}], 'nodes': nodes, 'meshes': meshes_gl, 'materials': mats_gl,
          'textures': tex_gl, 'images': img_gl, 'samplers': samplers, 'accessors': accs, 'bufferViews': views,
@@ -147,6 +170,7 @@ def main(src, out):
     open(os.path.join(out, 'r34.bin'), 'wb').write(bin_)
     json.dump(g, open(os.path.join(out, 'r34.gltf'), 'w'), ensure_ascii=False, separators=(',', ':'))
     tris = sum(accs[mm['primitives'][0]['indices']]['count'] for mm in meshes_gl) // 3
+    print('wheels', {w: [round(float(c), 3) for c in centers[w]] for w in wheel_meshes})
     print('materials', len(mats_gl), 'tris', tris, 'images', len(img_gl), 'bin MB', round(len(bin_) / 1e6, 2))
 
 

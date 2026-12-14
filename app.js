@@ -1,7 +1,7 @@
 /* G track — 画面・センサー・記録・解析 */
 {
 'use strict';
-const VER = '1.11.1';
+const VER = '1.12.0';
 const $ = id => document.getElementById(id);
 const C = window.Core, G0 = C.G0, NS = C.NS;
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -27,7 +27,7 @@ const DEF = {
   markersOn: false, markerLabels: '段差,異音,振動,その他',
   tiles: 'apple', follow: true, trackColor: 'G', trkGMax: 0, trkProg: true, recMode: 'manual', sv: 3, playSpan: 0,
   mapHeadUp: true, layoutPlay: 'mg', hdgTau: 0.8,
-  carColor: '#0a3d9e', carIri: false, carBody: 'ztune', cust: { recolor: false, color: '#0a3d9e', iri: false, paint: [], rot: 0, flip: false }, power: 'normal', rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
+  carColor: '#0a3d9e', carIri: false, carBody: 'ztune', cust: { recolor: false, color: '#0a3d9e', iri: false, paint: [], rot: 0, flip: false }, power: 'normal', liveTrail: false, rimColor: '#ffffff', car3d: true, carSize: 'fixed', carPx: 64,
   col: { G: '#f0a868', gx: '#e6c86e', gy: '#ef6b6b', gz: '#86d0c8', yaw: '#8fd19e', yacc: '#f0964f', spd: '#6cc6d9' },
   vehicle: '', condition: '',
   layout: 'mbg', sizes: {},
@@ -201,11 +201,14 @@ const POWER = { eco: { fps: 15, pr: 1.5 }, normal: { fps: 30, pr: 2 }, high: { f
 const pw = () => POWER[S.power] || POWER.normal;
 function applyPower() { if (mapOK) GMap.setPixelRatio(Math.min(window.devicePixelRatio || 1, pw().pr)); }
 let follow = S.follow, mapOK = false, liveLL = [];
+// 走った軌跡: 記録中は常に表示、記録していない時は設定（S.liveTrail、最初はオフ）
+const liveShown = () => (S.liveTrail || !!state.rec) ? liveLL : [];
+function updLive() { if (mapOK && state.phase === 'live') GMap.setLive(liveShown()); }
 const carImg = () => { try { return localStorage.getItem('gtrack.carimg') || ''; } catch (e) { return ''; } };
 function ensureMap() {
   if (mapOK) return;
   mapOK = GMap.init('map', { pixelRatio: Math.min(window.devicePixelRatio || 1, pw().pr), style: S.tiles, carColor: S.carColor, carImg: carImg(), onClick: ll => seekByMap(ll.lat, ll.lng), onDrag: () => setFollow(false) });
-  if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveLL); start3D(); }
+  if (mapOK) { GMap.setGates(S.gates, S.gateR); GMap.setLive(liveShown()); start3D(); }
 }
 // 3D車両（three.js）。読み込み完了までは2Dアイコンを表示
 const car3dOpts = () => ({ body: S.carBody, cust: S.cust, paint: S.carColor, iri: !!S.carIri, rim: S.rimColor, size: S.carSize, px: S.carPx });
@@ -387,7 +390,7 @@ function onFix(tAbs, g) {
   const R = state.rec; if (R && !R.paused) R.gps.push(Object.assign({ t: (tAbs - R.t0) / 1000 }, g, { hdg: fx.hdg }));
   state.gpsTxt = `GPS ±${g.acc != null ? Math.round(g.acc) : '?'}m`;
   liveLL.push([g.lon, g.lat]); if (liveLL.length > 4000) liveLL.splice(0, 1000);
-  if (state.phase === 'live' && mapOK) GMap.setLive(liveLL);
+  updLive();
 }
 function newProc() {
   if (!state.calib) return; const old = state.proc;
@@ -445,6 +448,7 @@ async function startRec(auto) {
   const now = nowAbs();
   const t0 = auto && state.pre.length ? (state.pre.find(p => p[0] >= now - S.trigPre * 1000) || [now])[0] : now;
   const id = 'r' + Date.now().toString(36);
+  setTimeout(updLive, 0);
   const R = state.rec = { id, auto, t0, samples: [], gps: [], markers: [], fS: 0, fG: 0, fM: 0, seq: 0, paused: false };
   if (auto) {
     for (const p of state.pre) if (p[0] >= t0) R.samples.push((p[0] - t0) / 1000, ...p.slice(1));
@@ -464,7 +468,7 @@ async function flushRec(status, Rin) {
   try { if (c.s.length || c.g.length || c.m.length) await DB.putChunk(c); await DB.putRun(R.meta); } catch (e) { toast('自動保存エラー: ' + e.message); }
 }
 async function stopRec(why) {
-  const R = state.rec; if (!R) return; clearInterval(R.timer); state.rec = null; bar();
+  const R = state.rec; if (!R) return; clearInterval(R.timer); state.rec = null; bar(); updLive();
   await flushRec('done', R);
   try {
     const run = { samples: R.samples, gps: R.gps, calib: R.meta.calib };
@@ -749,7 +753,9 @@ function loop(ts) {
     cur = state.last; peak = state.peak;
     if (state.frame % 2 === 0) { state.trail.push([cur.ax, cur.ay]); while (state.trail.length > S.trailLen) state.trail.shift(); }
   }
-  drawBall(cur, cmps, peak); drawGraph(); hud(cur); if (mapVisible()) mapTick(ts);
+  drawBall(cur, cmps, peak); drawGraph(); hud(cur);
+  if (window.Car3D) Car3D.setSpeed(state.phase === 'play' ? (state.play && state.play.playing ? (cur.v || 0) * S.playRate : 0) : (cur.v || 0));
+  if (mapVisible()) mapTick(ts);
 }
 
 // ================= 再生 =================
@@ -793,7 +799,7 @@ async function playRun(id, cmpIds) {
 }
 function reprocessPlay() { const p = state.play; if (!p) return; const r = procRun(p.run); p.d = r.d; p.peak = r.peak; p.cmp.forEach(cm => cm.d = procRun(cm.run).d); drawPlayTrack(); }
 $('backBtn').onclick = () => {
-  state.play = null; $('backBtn').classList.add('hidden'); if (mapOK) { GMap.clearTrack(); GMap.setCmp([]); GMap.setBubble(null); GMap.setLive(liveLL); } $('legend').classList.add('hidden'); follow = S.follow;
+  state.play = null; $('backBtn').classList.add('hidden'); if (mapOK) { GMap.clearTrack(); GMap.setCmp([]); GMap.setBubble(null); GMap.setLive(liveShown()); } $('legend').classList.add('hidden'); follow = S.follow;
   if (state.sensors) { state.phase = 'live'; bar(); layout(); } else { state.phase = 'start'; $('start').classList.remove('hidden'); }
 };
 
@@ -895,6 +901,7 @@ function applySettings(k) {
   if (['autoRange', 'yawUnit', 'maxG', 'gzMax', 'yawMaxDeg', 'spdMax'].includes(k) && state.play) state.play.rng = null;
   if (['fc', 'filter', 'mode', 'zeroPhase'].includes(k) && state.play) state.play.rng = null;
   if (k === 'power') applyPower();
+  if (k === 'liveTrail') updLive();
   if (k === 'tiles') setTiles(); if (['trackColor', 'spdMax', 'trkGMax', 'trkProg', 'gzMax', 'yawMaxDeg', 'yawUnit'].includes(k)) drawPlayTrack(); if (k === 'showMax') applyHV(); if (k === 'carColor' && mapOK) GMap.setCarLook(S.carColor, carImg());
   if (k === 'carBody' && !$('sheet').classList.contains('hidden')) setTimeout(() => optSheet('car'), 0);
   if (['car3d', 'carSize', 'carPx', 'carColor', 'rimColor', 'carBody', 'cust'].includes(k) && window.Car3D && mapOK) { Car3D.enable(S.car3d, car3dOpts()); GMap.set2D(!(S.car3d && Car3D.isReady())); } if (k === 'follow') setFollow(S.follow); if (k === 'mapHeadUp') updHdgBtn(); if (k === 'gateR') drawGates();
@@ -925,7 +932,7 @@ async function renderCust() {
   const pick = `<label class="btn g">${info ? '別のファイル' : 'ファイルを選ぶ'}<input type="file" id="custF" hidden></label>`;
   let h = row('モデルのファイル', pick, '.zip（FBX＋テクスチャ、解凍不要）/ .fbx / .glb / .gltf。この端末の中だけに保存し、外部へは送信しません');
   if (info) {
-    h += `<div class="muted" style="padding:4px 0">${escH(info.name)}${info.tris ? ` ・ ${polys(info.tris)} ・ テクスチャ ${info.tex}枚 ・ 全長 ${info.len.toFixed(2)}m` : '（保存済み・読み込み待ち）'}</div>
+    h += `<div class="muted" style="padding:4px 0">${escH(info.name)}${info.tris ? ` ・ ${polys(info.tris)} ・ テクスチャ ${info.tex}枚 ・ 全長 ${info.len.toFixed(2)}m<br>${info.wheels ? `タイヤ ${info.wheels}本を検出（車速に合わせて回転）` : 'タイヤの部品が見つからないため、タイヤは回りません'}` : '（保存済み・読み込み待ち）'}</div>
       <div class="btns"><button class="btn g" id="custRot">90°回転</button><button class="btn g" id="custFlip">前後反転</button><button class="btn g" id="custDel">削除</button></div>`;
     h += row('色', `<select id="custMode"><option value="0"${c.recolor ? '' : ' selected'}>元の色のまま</option><option value="1"${c.recolor ? ' selected' : ''}>ボディ色を変える</option></select>`);
     if (c.recolor && info.mats) {
@@ -999,6 +1006,7 @@ function optSheet(focus) {
       ${row('再生速度', sel('playRate', [[0.25, '×0.25'], [0.5, '×0.5'], [1, '×1'], [2, '×2'], [4, '×4']]))}`),
     sec('map', '地図', S.tiles === 'apple' ? 'Apple風' : '画像タイル',
       `${row('地図の種類', sel('tiles', GStyle.LIST))}
+      ${row('走った軌跡を表示（記録していない時）', chk('liveTrail'), '記録中は常に表示します')}
       ${row('軌跡の色分け（再生時）', sel('trackColor', TRK_OPTS))}
       ${row('軌跡が真っ赤になるG（0＝Gの最大値と同じ）', num('trkGMax', 0.05, 0, 3))}
       ${row('再生位置まで色付け（未走行はグレー）', chk('trkProg'))}

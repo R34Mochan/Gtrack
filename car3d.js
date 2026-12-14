@@ -9,6 +9,35 @@ const CAR_LEN = 4.52; // m（モデルの全長）
 const st = { map: null, model: null, ready: false, loading: false, enabled: false, lng: 139.76, lat: 35.68, hdg: 0, paint: '#0a3d9e', iri: false, body: 'ztune', cust: { recolor: false, color: '#0a3d9e', iri: false, paint: [], rot: 0, flip: false }, rim: '#ffffff', size: 'fixed', px: 64, onState: null };
 const mats = { paint: [], rim: [] };
 const RIM_MATS = ['Rim_Base', 'EXT_rim'];
+// ---- タイヤの回転 ----
+// 転がり（滑りなし）: ω = V / r。回転軸 = 上(Y) × 前方向。
+// 画面の更新は1秒に15〜60回なので、1回の描画で回す角度を 0.45rad（約26°）までに抑える
+// （それ以上だとスポークが止まって見えたり逆回転に見える「車輪の錯覚」が起きるため）
+const SPIN_MAX = 0.45;
+const spin = { a: 0, t: 0 };
+function findWheels(root) {
+  const out = [];
+  root.traverse(o => { if (/^WHEEL_(LF|RF|LR|RR)$/.test(o.name)) out.push(o); });
+  return out.map(o => ({ o, r: wheelRadius(o) }));
+}
+// 車輪ノードの中の形の高さ/2 = タイヤ半径（車輪ノードの座標系で計算。部品は車輪ノード直下で移動・回転なし）
+function wheelRadius(o) {
+  let lo = Infinity, hi = -Infinity;
+  o.traverse(m => { if (m.isMesh) { const g = m.geometry; if (!g.boundingBox) g.computeBoundingBox(); lo = Math.min(lo, g.boundingBox.min.y + m.position.y); hi = Math.max(hi, g.boundingBox.max.y + m.position.y); } });
+  return isFinite(hi - lo) ? Math.max(0.15, (hi - lo) / 2) : 0.32;
+}
+function spinWheels(wheels, yaw) {
+  if (!wheels || !wheels.length) return;
+  const now = performance.now(), dt = spin.t ? Math.min(0.2, (now - spin.t) / 1000) : 0; spin.t = now;
+  const r = wheels[0].r, v = Math.max(0, st.v || 0);
+  spin.a = (spin.a + Math.min(v / r * dt, SPIN_MAX)) % (Math.PI * 2);
+  const f = new THREE.Vector3(Math.sin(-yaw), 0, Math.cos(-yaw)), ax = new THREE.Vector3(0, 1, 0).cross(f).normalize();
+  const q = new THREE.Quaternion().setFromAxisAngle(ax, spin.a);
+  wheels.forEach(w => w.o.quaternion.copy(q));
+}
+// 「見やすい大きさ」をズームに合わせて少し大きく: 地図が2倍(ズーム+1)になると車は√2倍。ズーム16までは設定の大きさ、最大3倍
+const zoomGrow = z => Math.min(3, Math.pow(2, Math.max(0, z - 16) / 2));
+
 
 function applyColors() {
   mats.paint.forEach(m => {
@@ -51,7 +80,7 @@ async function loadCustom() {
     if (!f) throw new Error('自分のモデルがまだ読み込まれていません');
     const r = await m.parse(f.name, f.buf, s => { mark('load:' + s); status('loading', { unzip: 10, parse: 30, tex: 70, fit: 90 }[s] || 0); });
     mark(null);
-    cust.obj = r.obj; cust.info = r.info; cust.paintMats = new Map(); applyCustom();
+    cust.obj = r.obj; cust.info = r.info; cust.wheels = r.wheels; cust.paintMats = new Map(); applyCustom();
     cust.loading = false; status('ready');
   } catch (e) { mark(null); cust.loading = false; status('error', String(e.message || e)); if (!st.model) load(); }
 }
@@ -64,7 +93,7 @@ function load() {
   const mgr = new THREE.LoadingManager();
   mgr.onProgress = (url, done, total) => status('loading', Math.round(done / total * 100));
   new GLTFLoader(mgr).load('./car/r34.gltf', g => {
-    st.model = g.scene;
+    st.model = g.scene; st.wheels = null;
     st.model.traverse(o => {
       if (!o.isMesh) return;
       const n = o.material.name;
@@ -108,8 +137,10 @@ const layer = {
     let k = 1;
     if (st.size === 'fixed') { // 画面上の全長が約 st.px ピクセルになるよう拡大（実寸より小さくはしない）
       const mpp = 40075016.686 * Math.cos(st.lat * Math.PI / 180) / (512 * Math.pow(2, this.map.getZoom()));
-      k = Math.max(1, st.px * mpp / (model === cust.obj ? cust.info.len : CAR_LEN));
+      k = Math.max(1, st.px * zoomGrow(this.map.getZoom()) * mpp / (model === cust.obj ? cust.info.len : CAR_LEN));
     }
+    if (model === cust.obj) spinWheels(cust.wheels, cust.obj.rotation.y);
+    else { if (!st.wheels) st.wheels = findWheels(st.model); spinWheels(st.wheels, 0); }
     const s = mpu * k;
     // 描画用の「世界座標」= メルカトルの y を反転（x東・y北・z上の右手系）。モデル: Y上・Z前・X左
     // 方位 hdg（北から時計回り）を向ける
@@ -162,15 +193,19 @@ const Car3D = {
     say('save');
     try { await m.saveFile(file.name, buf); } catch (e) { r.info.saveError = String(e.message || e.name || e); }
     mark(null);
-    cust.obj = r.obj; cust.info = r.info; cust.paintMats = new Map(); applyCustom(); status('ready');
+    cust.obj = r.obj; cust.info = r.info; cust.wheels = r.wheels; cust.paintMats = new Map(); applyCustom(); status('ready');
     return r.info;
   },
   async customInfo() {
     if (cust.info) return cust.info;
     try { const f = await (await ccMod()).readFile(); return f ? { name: f.name, pending: true } : null; } catch (e) { return null; }
   },
-  async removeCustom() { await (await ccMod()).deleteFile(); cust.obj = null; cust.info = null; if (st.map) st.map.triggerRepaint(); },
+  async removeCustom() { await (await ccMod()).deleteFile(); cust.obj = null; cust.info = null; cust.wheels = null; if (st.map) st.map.triggerRepaint(); },
   isReady: () => st.enabled && !!active(),
+  // 車速 [m/s]（タイヤの回転用）
+  setSpeed(v) { st.v = isFinite(v) ? v : 0; },
+  debug: () => ({ spin: spin.a, v: st.v, wheels: (st.wheels || []).length }),
+  zoomGrow,
   onState(cb) { st.onState = cb; }
 };
 window.Car3D = Car3D;
